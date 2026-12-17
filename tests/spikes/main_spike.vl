@@ -1,0 +1,31 @@
+use "sub/helper.vl"
+
+// S1: extern GAS stub address via fn->u64 cast
+extern act ext_stub_0() -> void
+
+// S3: file-scope globals
+data GdtEntrySpike #packed {
+    limit_lo: u16
+    base_lo: u16
+    base_mid: u8
+    access: u8
+    flags_limit: u16
+    base_hi: u8
+}
+
+mut g_counter: u64 = 0 as u64
+
+extern act spike_gdt_base() -> u64
+
+act spike_main() -> void {
+    let f: act() -> void = ext_stub_0
+    let fa: u64 = f as u64
+    g_counter = fa
+    // GAS-table pattern: base as u64 from accessor, int->ptr cast, fill
+    let gp: @GdtEntrySpike = spike_gdt_base() as @GdtEntrySpike
+    gp[1].access = 0x9A as u8
+    gp[2].flags_limit = 0x2000 as u16
+    let ok: bool = helper_putc_ok()
+    loop fa == (0 as u64) and ok {
+    }
+}

@@ -1,0 +1,80 @@
+// vfs_test.vl — VFS test (ROADMAP M20).
+//
+// Mounts the VELFS1 filesystem from the ATA disk (see
+// tests/make_disk.py), lists files, reads HELLO.TXT and verifies
+// contents + EOF semantics, checks USER_B.ELF magic via the VFS,
+// verifies a second open of HELLO.TXT hits the sector cache, and
+// confirms open of a missing file fails with -1.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act bytes_eq(buf: u64, expect: string) -> bool {
+    mut i: u64 = 0 as u64
+    loop expect[i as i32] != (0 as u8) {
+        if volatile_read((buf + i) as @u8) != expect[i as i32] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS test (M20) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+
+    if vfs_init() == false {
+        serial_write("[vfs] FAIL: mount failed\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    vfs_list()
+
+    let buf: u64 = heap_alloc(512 as u64)
+    let fd: i64 = vfs_open("HELLO.TXT")
+    let n1: u32 = vfs_read(fd, buf, 64 as u32)
+    let hello_ok: bool = n1 == (15 as u32) and bytes_eq(buf, "hello from vfs\n")
+    klog_dec("[vfs] hello ok=", bool2u64(hello_ok))
+    let n2: u32 = vfs_read(fd, buf, 64 as u32)
+    klog_dec("[vfs] eof ok=", bool2u64(n2 == (0 as u32)))
+    vfs_close(fd)
+
+    let fd_again: i64 = vfs_open("HELLO.TXT")
+    let n3: u32 = vfs_read(fd_again, buf, 64 as u32)
+    klog_dec("[vfs] reread ok=", bool2u64(n3 == (15 as u32) and bytes_eq(buf, "hello from vfs\n")))
+    vfs_close(fd_again)
+    klog_dec("[vfs] cache hits=", vfs_cache_hits())
+
+    let fd_b: i64 = vfs_open("USER_B.ELF")
+    let nb: u32 = vfs_read(fd_b, buf, 16 as u32)
+    mut elf_ok: bool = false
+    if nb == (16 as u32) and volatile_read(buf as @u8) == (0x7F as u8) and volatile_read((buf + (1 as u64)) as @u8) == (69 as u8) and volatile_read((buf + (2 as u64)) as @u8) == (76 as u8) and volatile_read((buf + (3 as u64)) as @u8) == (70 as u8) and volatile_read((buf + (4 as u64)) as @u8) == (2 as u8) {
+        elf_ok = true
+    }
+    klog_dec("[vfs] elf magic ok=", bool2u64(elf_ok))
+    vfs_close(fd_b)
+
+    let fd_missing: i64 = vfs_open("NOPE.TXT")
+    klog_dec("[vfs] missing ok=", bool2u64(fd_missing == (-1 as i64)))
+
+    serial_write("[vfs] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

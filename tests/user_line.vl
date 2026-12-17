@@ -1,0 +1,64 @@
+// user_line.vl — serial line discipline user program (ROADMAP T43).
+//
+// Runs as thread 1. Installs a SIGINT handler, switches the
+// console to cooked+echo (syscall 12), then:
+//  1. reads a line (kernel injects "ab<BS>c\n" -> "ac\n"),
+//  2. reads another line after an injected ^C (partial "xy"
+//     discarded, SIGINT delivered to the handler) -> "z\n",
+//  3. switches back to raw and reads one unadorned byte ('q').
+// Exits 110 (111..116 per phase).
+use "userlib.vl"
+
+extern act sig_restorer() -> void
+
+mut g_int: u64 = 0 as u64
+
+act on_int(sig: u64) -> void {
+    g_int = sig
+}
+
+act read_retry(buf: @u8, max: u64) -> u64 {
+    mut n: u64 = 0 as u64
+    mut tries: u64 = 0 as u64
+    loop tries < (2000 as u64) and n == (0 as u64) {
+        n = sys_read(0 as i64, buf, max)
+        if n == (0 as u64) {
+            sys_yield()
+        }
+        tries += 1
+    }
+    return n
+}
+
+act _start() -> void {
+    mut sa: [4]u64
+    mut buf: [64]u8
+    let h: act(u64) -> void = on_int
+    let r: act() -> void = sig_restorer
+    sa[0] = h as u64
+    sa[1] = 0 as u64
+    sa[2] = r as u64
+    sa[3] = 0 as u64
+    check(sys_sigaction(2 as u64, @sa[0], @sa[0]) == (0 as u64), 111 as u64)
+    // Cooked + echo on; previous mode must be raw/no-echo (0).
+    let old_mode: u64 = sys_gen(12 as u64, 1 as u64, 1 as u64, 0 as u64)
+    check(old_mode == (0 as u64), 111 as u64)
+    user_puts("user_line cooked ready\n")
+    let n1: u64 = read_retry(@buf[0], 64 as u64)
+    check(n1 == (3 as u64), 112 as u64)
+    check(buf[0] == (97 as u8) and buf[1] == (99 as u8) and buf[2] == (10 as u8), 112 as u64)
+    user_puts("user_line cooked ok\n")
+    // ^C was injected mid-line by the kernel test before "z\n".
+    let n2: u64 = read_retry(@buf[0], 64 as u64)
+    check(n2 == (2 as u64), 113 as u64)
+    check(buf[0] == (122 as u8) and buf[1] == (10 as u8), 113 as u64)
+    check(g_int == (2 as u64), 114 as u64)
+    user_puts("user_line ctrlc ok\n")
+    // Back to raw, no echo: single byte comes straight through.
+    let old2: u64 = sys_gen(12 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(old2 == (3 as u64), 114 as u64)
+    let n3: u64 = read_retry(@buf[0], 64 as u64)
+    check(n3 == (1 as u64) and buf[0] == (113 as u8), 115 as u64)
+    user_puts("user_line raw ok\n")
+    sys_exit(110 as u64)
+}

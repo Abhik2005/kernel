@@ -1,0 +1,104 @@
+// net_test.vl — networking test (ROADMAP T48, gap 15.2).
+//
+// Boots the stack (loopback + e1000), launches USER_M.ELF
+// (tests/user_net.vl, LBA832) which does a UDP loopback
+// round-trip and a raw ICMP echo via sockets, and separately
+// verifies the e1000 link state and an ARP resolution against
+// the QEMU slirp gateway (10.0.2.2).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/drivers/virtio_net.vl"
+use "../src/net/net.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo network test (T48) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    net_init()
+    if nic_present() == false {
+        ok = false
+    }
+    let link: bool = nic_link_up()
+    klog_dec("[net] link up=", bool2u64(link))
+    if link == false {
+        ok = false
+    }
+    let cr3: u64 = sched_new_address_space(1 as u64)
+    if cr3 == (0 as u64) {
+        ok = false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_at(832 as u32, elf_size_at(24 as u32))
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    if loaded == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    klog_dec("[net] load ok=", bool2u64(loaded))
+    serial_write("[net] program launched\r\n")
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    let code: u64 = sched_exit_code(1 as u64)
+    serial_write("[net] user exited code=")
+    klog_dec("", code)
+    if code != (120 as u64) {
+        ok = false
+    }
+    // ARP resolution against the slirp gateway exercises e1000 RX.
+    let mac: u64 = net_arp_lookup(167772674 as u64)
+    klog_dec("[net] tx frames=", nic_tx_frames())
+    klog_dec("[net] rx frames=", nic_rx_frames())
+    let arp_ok: bool = mac != (0 as u64)
+    klog_hex64("[net] gateway mac=", mac)
+    klog_dec("[net] arp ok=", bool2u64(arp_ok))
+    if arp_ok == false {
+        ok = false
+    }
+    klog_dec("[net] test ok=", bool2u64(ok))
+    serial_write("[net] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

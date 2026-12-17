@@ -1,0 +1,115 @@
+// shell_test.vl — interactive shell test (ROADMAP T54-shell).
+//
+// Launches USER_Q.ELF (the shell) via the launcher, then feeds
+// it cooked-mode stdin lines through the serial line discipline
+// (same injection path as the IRQ RX drain): help, ls,
+// cat HELLO.TXT, run USER_B.ELF, exit. Verifies the shell's
+// exit status (0) via the launcher wait.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act inject_str(s: string) -> void {
+    mut i: i32 = 0
+    loop s[i] != (0 as u8) {
+        serial_rx_inject_byte(s[i])
+        i += 1
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo shell test (T54) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let slot: i64 = launcher_exec("USER_Q.ELF", "shell", "", 0 as u64)
+    klog_dec("[shell] thread=", slot as u64)
+
+    if slot < (0 as i64) {
+        ok = false
+    }
+    sched_sleep(300 as u64)
+    inject_str("help\n")
+    sched_sleep(300 as u64)
+    inject_str("ls\n")
+    sched_sleep(300 as u64)
+    inject_str("cat HELLO.TXT\n")
+    sched_sleep(300 as u64)
+    inject_str("echo hello-from-shell > OUT.TXT\n")
+    sched_sleep(300 as u64)
+    inject_str("cat OUT.TXT\n")
+    sched_sleep(300 as u64)
+    inject_str("run USER_B.ELF\n")
+    sched_sleep(800 as u64)
+    inject_str("run USER_B.ELF | cat\n")
+    sched_sleep(800 as u64)
+    inject_str("run USER_A.ELF &\n")
+    sched_sleep(600 as u64)
+    inject_str("jobs\n")
+    sched_sleep(400 as u64)
+    inject_str("exit\n")
+    mut polls: u64 = 0 as u64
+    loop polls < (2000 as u64) and sched_thread_state(slot as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    let st: u64 = launcher_wait_status(slot)
+    let okst: bool = st == (0 as u64)
+    klog_dec("[shell] exit status=", st)
+    klog_dec("[shell] status ok=", bool2u64(okst))
+    if okst == false {
+        ok = false
+    }
+    // Kernel-side: the redirected file must contain exactly
+    // "hello-from-shell\n" (creat reserved 64 KiB, ftruncate
+    // cut it to the written length).
+    let fdo: i64 = vfs_open("OUT.TXT")
+    mut out_ok: bool = fdo >= (0 as i64)
+    if fdo >= (0 as i64) {
+        let szo: i64 = vfs_entry_size("OUT.TXT")
+        if szo != (17 as i64) {
+            out_ok = false
+        }
+        let rbuf: u64 = heap_alloc(64 as u64)
+        let got: u32 = vfs_read(fdo, rbuf, 64 as u32)
+        if got != (17 as u32) or volatile_read(rbuf as @u8) != (104 as u8) or volatile_read((rbuf + (16 as u64)) as @u8) != (10 as u8) {
+            out_ok = false
+        }
+        heap_free(rbuf)
+        vfs_close(fdo)
+    }
+    klog_dec("[shell] outfile ok=", bool2u64(out_ok))
+    if out_ok == false {
+        ok = false
+    }
+    klog_dec("[shell] test ok=", bool2u64(ok))
+    serial_write("[shell] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

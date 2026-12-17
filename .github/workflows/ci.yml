@@ -1,0 +1,57 @@
+# CI for the Velo kernel (ROADMAP T59).
+#
+# Best-effort pipeline (not yet exercised against a live GitHub
+# runner from this workstation — verify on first push):
+#   1. check out velo-compiler/velo at the COMPILER.lock commit
+#      and bootstrap the compiler (scripts/bootstrap.sh),
+#   2. build the kernel + test ELFs with the host cross gcc,
+#   3. run make check (incl. host_check.py structural tests), then
+#      a QEMU smoke subset that avoids the WSL-only image tooling
+#      (grub/limine/UEFI image rebuilds stay local; the committed
+#      images in build/ are NOT used here — smoke cases run the
+#      freshly built kernel.elf directly).
+#
+# Known rough edges on a stock Ubuntu runner:
+#   - CROSS override: the Makefile defaults to x86_64-elf-gcc;
+#     CI installs gcc-x86-64-linux-gnu and passes
+#     CROSS=x86_64-linux-gnu-gcc (freestanding -m64 builds work
+#     with the host driver; AP blobs use objcopy from binutils).
+#   - QEMU cases needing xorriso/grub-mkrescue/OVMF (grub, limine,
+#     uefi, bootinfo) are excluded from the smoke subset.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 make
+
+      - name: Fetch pinned Velo compiler
+        run: |
+          PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
+          git clone https://github.com/velo-compiler/velo.git easylang
+          cd easylang && git checkout "$PIN"
+          bash scripts/bootstrap.sh
+
+      - name: Build kernel and tests
+        working-directory: kernel
+        run: |
+          make clean-cache
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" all
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" check
+
+      - name: QEMU smoke subset
+        working-directory: kernel
+        run: |
+          python3 tests/run_all.py kernel_disk baremetal ring3 elfload multi spawn net launcher fuzz vfsdel power

@@ -1,0 +1,33 @@
+// user_velo.vl — userland program written in Velo itself (ROADMAP M9).
+//
+// Freestanding Velo (no hosted headers/libc), linked at VA 0x20000000
+// by tests/user.ld, loaded from disk by elfload.vl and entered at
+// _start on a loader-allocated user stack. Syscalls use the M7
+// custom ABI via inline asm: rax=1 write (rsi=buf, rdx=len),
+// rax=2 exit (rdi=code). Bounds/div checks route to the freestanding
+// header's weak panic (hlt loop) — a privileged-instruction #GP from
+// ring 3 would surface through the kernel exception dump instead.
+//
+// M10: exercises loader data paths beyond M9's single text segment —
+// an initialized .data global (copy must deliver 40, incremented to
+// 42) and an uninitialized .bss global (loader memsz>filesz zero-fill
+// must deliver 0). Exit code 12 on success, 99 on check failure.
+
+
+
+use "userlib.vl"
+mut g_counter: u64 = 40 as u64
+mut g_zero: u64
+
+
+act _start() -> void {
+    user_puts("hello from Velo!\n")
+    g_counter += 2 as u64
+    if g_zero == (0 as u64) and g_counter == (42 as u64) {
+        user_puts("data+bss ok\n")
+    } else {
+        user_puts("FAIL data/bss\n")
+        sys_exit(99 as u64)
+    }
+    sys_exit(12 as u64)
+}

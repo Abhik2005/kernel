@@ -1,0 +1,62 @@
+// argv_test.vl — argv passing test (ROADMAP M22).
+//
+// Loads user_argv.elf (LBA256) with elf_load_argv (argc=2,
+// argv = ["USER_E.ELF", "hello-argv"]) and enters via the M7
+// syscall path. The user program verifies argc/argv through the
+// GAS entry stub accessors and exits 52 (51 on mismatch).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+extern act sched_stack1() -> u64
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act enter_user_mode(rip: u64, rsp: u64) -> void
+
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo argv test (M22) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    asm("sti")
+    let size: u64 = elf_size_at(8 as u32)
+    if elf_load_argv(256 as u32, size, "USER_E.ELF", "hello-argv") == false {
+        serial_write("[argv] FAIL: load failed\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+    sched_init(2 as u64)
+    klog_hex64("[argv] entering user entry=", elf_entry())
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    serial_write("[argv] user exited code=")
+    klog_dec("", sched_exit_code(1 as u64))
+    serial_write("[argv] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

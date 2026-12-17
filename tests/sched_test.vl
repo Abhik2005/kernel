@@ -1,0 +1,63 @@
+// sched_test.vl — preemptive round-robin scheduler test (ROADMAP M11).
+//
+// Three kernel threads (main + A + B on private stacks from
+// sched.S) timeshare via LAPIC-timer preemption: cpu.vl
+// sched_on_timer sets the GAS frame-swap flag every 50 ticks and
+// isr_common swaps register frames between threads. Each thread
+// owns one counter global and logs every 500k increments, so the
+// serial log proves every thread keeps progressing despite being
+// descheduled mid-loop. Run: make run-sched-test (or run_all case).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+mut g_count_main: u64 = 0 as u64
+mut g_count_a: u64 = 0 as u64
+mut g_count_b: u64 = 0 as u64
+
+act thread_a() -> void {
+    loop {
+        g_count_a += 1
+        if g_count_a % (2000000 as u64) == (0 as u64) {
+            klog_dec("[thread A] laps=", g_count_a)
+        }
+    }
+}
+
+act thread_b() -> void {
+    loop {
+        g_count_b += 1
+        if g_count_b % (2000000 as u64) == (0 as u64) {
+            klog_dec("[thread B] laps=", g_count_b)
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo scheduler test (M11) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    let fa: act() -> void = thread_a
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_b
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(3 as u64)
+    asm("sti")
+    serial_write("[sched] main thread running (preemption imminent)\r\n")
+
+    loop {
+        g_count_main += 1
+        if g_count_main % (2000000 as u64) == (0 as u64) {
+            klog_dec("[thread MAIN] laps=", g_count_main)
+        }
+    }
+}

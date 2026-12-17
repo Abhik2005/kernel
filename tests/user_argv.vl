@@ -1,0 +1,24 @@
+// user_argv.vl — argv userland program (ROADMAP M22).
+// Entry arrives via user_argv_stub.S (_start captures the loader's
+// initial stack slots), then velo_start verifies argc/argv and
+// exits 52 (51 on any mismatch).
+use "userlib.vl"
+extern act argc_val() -> u64
+extern act argv0_val() -> u64
+extern act argv1_val() -> u64
+
+
+
+
+
+act velo_start() -> void {
+    let argc: u64 = argc_val()
+    let ok0: bool = streq_at(argv0_val(), "USER_E.ELF")
+    let ok1: bool = streq_at(argv1_val(), "hello-argv")
+    if argc == (2 as u64) and ok0 and ok1 {
+        user_puts("argv ok\n")
+        sys_exit(52 as u64)
+    }
+    user_puts("argv BAD\n")
+    sys_exit(51 as u64)
+}

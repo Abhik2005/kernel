@@ -1,0 +1,126 @@
+// e1000_probe.vl — minimal libqos-mimic TX test (T48 debug).
+use "../../src/drivers/serial.vl"
+use "../../src/arch/x86_64/cpu.vl"
+use "../../src/mm/pmm.vl"
+use "../../src/drivers/pci.vl"
+
+act rd(base: u64, off: u64) -> u32 {
+    return volatile_read((base + off) as @u32)
+}
+
+act wr(base: u64, off: u64, v: u32) -> void {
+    volatile_write((base + off) as @u32, v)
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== e1000 TX probe ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    pci_enum()
+    mut base: u64 = 0 as u64
+    mut devidx: u64 = 0 as u64
+    mut idx: u64 = 0 as u64
+    loop idx < (16 as u64) {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            if (id32 & (65535 as u32)) == (0x8086 as u32) and (id32 >> (16 as u32)) == (0x10D3 as u32) {
+                let cmd: u32 = pci_cfg_read16(bus, slot, fn, (4 as u32)) as u32
+                pci_cfg_write16(bus, slot, fn, (4 as u32), (cmd | (6 as u32)) as u16)
+                base = pci_device_bar(idx, 0 as u64)
+                devidx = idx
+                klog_hex64("[ep] base=", base)
+            }
+        }
+        idx += 1
+    }
+    // MSI-X arm (T18 proved TX completes with it): map entry0 -> vec 40.
+    let msix_ok: bool = pci_msix_map(devidx, 0 as u64, 40 as u32, 0 as u64)
+    klog_dec("[ep] msix map ok=", bool2u64(msix_ok))
+    let msix_en: bool = pci_msix_enable(devidx)
+    klog_dec("[ep] msix enable ok=", bool2u64(msix_en))
+    if base == (0 as u64) {
+        serial_write("[ep] no device\r\n")
+        loop { asm("hlt") }
+    }
+    // libqos order:
+    wr(base, 0 as u64, rd(base, 0 as u64) | (67108864 as u32) | (64 as u32))
+    mut g: u64 = 0 as u64
+    loop g < (1000000 as u64) and (rd(base, 0 as u64) & (67108864 as u32)) != (0 as u32) {
+        g += 1
+    }
+    klog_dec("[ep] reset guard=", g)
+    wr(base, 0x0100 as u64, 0 as u32)
+    wr(base, 0x0400 as u64, 0 as u32)
+    wr(base, 0x0018 as u64, rd(base, 0x0018 as u64) | (268435456 as u32))
+    let desc: u64 = pmm_alloc_contig(1 as u64)
+    let buf: u64 = pmm_alloc_contig(1 as u64)
+    mut z: u64 = 0 as u64
+    loop z < (4096 as u64) {
+        volatile_write((desc + z) as @u8, 0 as u8)
+        volatile_write((buf + z) as @u8, 0 as u8)
+        z += 1
+    }
+    mut i: u64 = 0 as u64
+    loop i < (60 as u64) {
+        volatile_write((buf + i) as @u8, 0xAB as u8)
+        i += 1
+    }
+    // broadcast dst, src from RAL
+    let ral: u32 = rd(base, 0x5400 as u64)
+    let rah: u32 = rd(base, 0x5404 as u64)
+    mut j: u64 = 0 as u64
+    loop j < (6 as u64) {
+        volatile_write((buf + j) as @u8, 0xFF as u8)
+        j += 1
+    }
+    volatile_write((buf + (6 as u64)) as @u8, (ral & (255 as u32)) as u8)
+    volatile_write((buf + (7 as u64)) as @u8, ((ral >> (8 as u32)) & (255 as u32)) as u8)
+    volatile_write((buf + (8 as u64)) as @u8, ((ral >> (16 as u32)) & (255 as u32)) as u8)
+    volatile_write((buf + (9 as u64)) as @u8, ((ral >> (24 as u32)) & (255 as u32)) as u8)
+    volatile_write((buf + (10 as u64)) as @u8, (rah & (255 as u32)) as u8)
+    volatile_write((buf + (11 as u64)) as @u8, ((rah >> (8 as u32)) & (255 as u32)) as u8)
+    volatile_write((buf + (12 as u64)) as @u8, 8 as u8)
+    volatile_write((buf + (13 as u64)) as @u8, 0 as u8)
+    wr(base, 0x3800 as u64, desc as u32)
+    wr(base, 0x3804 as u64, (desc >> (32 as u64)) as u32)
+    wr(base, 0x3808 as u64, 4096 as u32)
+    wr(base, 0x3818 as u64, 0 as u32)
+    wr(base, 0x3810 as u64, 0 as u32)
+    wr(base, 0x0400 as u64, 1 as u32)
+    wr(base, 0x00D0 as u64, 4294967295 as u32)
+    // IVAR: TX0 valid (vec field 0) + TX_INT_EVERY_WB (bit31)
+    wr(base, 0x00E4 as u64, 2147483648 as u32)
+    // one legacy data desc: addr, len60, cmd EOP|IFCS|RS
+    volatile_write(desc as @u64, buf)
+    volatile_write((desc + (8 as u64)) as @u16, 60 as u16)
+    volatile_write((desc + (11 as u64)) as @u8, 11 as u8)
+    asm("mfence" ::: "memory")
+    wr(base, 0x0438 as u64, 1 as u32)
+    klog_dec("[ep] alias tdt->pretry=", rd(base, 0x3818 as u64) as u64)
+    wr(base, 0x3818 as u64, 1 as u32)
+    klog_dec("[ep] tdt=", rd(base, 0x3818 as u64) as u64)
+    mut polls: u64 = 0 as u64
+    loop polls < (20000000 as u64) and (volatile_read((desc + (12 as u64)) as @u8) & (1 as u8)) == (0 as u8) {
+        rd(base, 0x3810 as u64)
+        polls += 1
+    }
+    klog_dec("[ep] polls=", polls)
+    klog_dec("[ep] desc status=", volatile_read((desc + (12 as u64)) as @u8) as u64)
+    klog_dec("[ep] TDH=", rd(base, 0x3810 as u64) as u64)
+    serial_write("[ep] done\r\n")
+    asm("cli")
+    loop { asm("hlt") }
+}

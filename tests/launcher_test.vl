@@ -1,0 +1,72 @@
+// launcher_test.vl — exec-by-name launcher test (ROADMAP T53).
+//
+// Uses the kernel launcher API (elfload.vl): exec USER_A.ELF by
+// name with argv, wait via waitpid-status, expect exit 12; a
+// missing program fails cleanly (-1, no slot leak); then exec
+// USER_B (21) and USER_C (22) to prove slot reuse after reap.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo launcher test (T53) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let st1: i64 = launcher_exec_wait("USER_A.ELF", "USER_A.ELF", "hello-launcher", 0 as u64)
+    let ok1: bool = st1 >= (0 as i64) and ((st1 as u64) >> (8 as u64)) == (12 as u64) and ((st1 as u64) & (127 as u64)) == (0 as u64)
+    klog_dec("[launch] USER_A status=", st1 as u64)
+    klog_dec("[launch] A ok=", bool2u64(ok1))
+    if ok1 == false {
+        ok = false
+    }
+    let bad: i64 = launcher_exec("NOPE.ELF", "NOPE.ELF", "", 0 as u64)
+    let ok_bad: bool = bad == (-1 as i64)
+    klog_dec("[launch] missing refused ok=", bool2u64(ok_bad))
+    if ok_bad == false {
+        ok = false
+    }
+    let st2: i64 = launcher_exec_wait("USER_B.ELF", "USER_B.ELF", "", 0 as u64)
+    let ok2: bool = st2 >= (0 as i64) and ((st2 as u64) >> (8 as u64)) == (21 as u64)
+    klog_dec("[launch] USER_B status=", st2 as u64)
+    klog_dec("[launch] B ok=", bool2u64(ok2))
+    if ok2 == false {
+        ok = false
+    }
+    let st3: i64 = launcher_exec_wait("USER_C.ELF", "USER_C.ELF", "", 0 as u64)
+    let ok3: bool = st3 >= (0 as i64) and ((st3 as u64) >> (8 as u64)) == (22 as u64)
+    klog_dec("[launch] USER_C status=", st3 as u64)
+    klog_dec("[launch] C ok=", bool2u64(ok3))
+    if ok3 == false {
+        ok = false
+    }
+    klog_dec("[launch] test ok=", bool2u64(ok))
+    serial_write("[launch] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

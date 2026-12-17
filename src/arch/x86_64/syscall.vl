@@ -1,0 +1,1277 @@
+// syscall.vl — canonical kernel syscall dispatcher (ROADMAP T37).
+//
+// Single dispatcher used by every ring-3 test (replacing the ten
+// per-test copies; ring3.S syscall_entry calls `syscall_dispatch`).
+// ABI (SysRegs from ring3.S): rax = number, rdi/rsi/rdx = args.
+//   1  write(buf=rsi, len=rdx) -> len          (legacy stdout)
+//   2  exit(code=rdi)                          (records exit code,
+//                                               marks done; main-thread
+//                                               exit halts the kernel)
+//   3  open(name=rsi, len=rdx) -> fd+3 | -1    (VFS; errno set on fail)
+//   4  read(fd=rdi, buf=rsi, len=rdx) -> n     (fd 0 = serial stdin)
+//   5  close(fd=rdi) -> 0 | -1                 (fds 0/1/2: no-op 0)
+//   6  yield() -> 0
+//   7  sleep(ticks=rdi) -> 0
+//   8  time() -> epoch seconds (RTC)
+//   9  getpid() -> current thread index
+//  10  write_fd(fd=rdi, buf=rsi, len=rdx) -> n (1/2 = serial, >=3 VFS)
+//  11  errno() -> per-thread errno (slot+7)
+//  12  console_mode(cooked=rdi, echo=rsi) -> old mode (T43)
+//  24  socket(domain=rdi, type=rsi, proto=rdx) -> fd(100+) (T48)
+//  25  bind(fd=rdi, sockaddr=rsi, len=rdx)      (T48; AF_INET)
+//  26  connect(fd=rdi, sockaddr=rsi, len=rdx)   (T48)
+//  27  sendto(fd, buf, len, flags=r10, dest=r8, dlen=r9) (T48;
+//      flags ride in r10: rcx is clobbered by `syscall`)
+//  28  recvfrom(fd, buf, len, flags=r10, src=r8, slen=r9) (T48)
+//  29  send(fd, buf, len, flags=r10)            (T48, connected)
+//  30  recv(fd, buf, len, flags=r10)            (T48, connected)
+//  Socket fds are 100+slot; read/write/close route them to the
+//  net layer. Types: SOCK_DGRAM(2)=UDP, SOCK_RAW(3)=ICMP lite.
+//  MSG_DONTWAIT=0x40 in flags (r10) for recv/send.
+//  31  spawn(path=rsi, len=rdx) -> child slot (T54; child argv
+//      empty, collect via waitpid 19)
+//  32  getdents(buf=rsi, len=rdx) -> bytes (T54-shell)
+//  33  creat(name=rsi, len=rdx) -> fd+3 (T54-plan P4; 64 KiB reserve)
+//  34  ftruncate(fd=rdi, len=rsi) -> 0 (T54-plan P4)
+//  35  fork() -> child slot / 0 in child (T54; COW clone)
+//  36  pipe2(fds=rsi) -> 0 (T54-pipes; fds 200+2i read, 201+2i write)
+//  37  dup2(old=rdi, new=rsi) -> new (T54-pipes; new must be 0/1/2)
+//  16  sigreturn        (T40: restores the delivery frame)
+//  17  sigprocmask      (T40: how=block/unblock/setmask, u64 mask
+//      by pointer; KILL/STOP bits always stripped)
+//  18  kill(pid=rdi, sig=rsi) (T40; pid = thread idx 0..7)
+//  19  waitpid(pid=rdi, status=rsi, opts=rdx) (T40; WNOHANG=1,
+//      WUNTRACED=2; reaps the child; main thread waits)
+//  20  sigaction(signo=rdi, act=rsi, oact=rdx) (T40; lite struct
+//      {handler, flags, restorer, mask})
+//  21  brk(addr=rdi) -> new brk | -1 (T39; heap arena per thread
+//      at 0x30000000 + idx*8MiB, lazy demand-zero pages, 8 MiB cap;
+//      addr==0 queries; shrinking unmaps + frees faulted pages)
+//  22  mmap(addr=rdi, len=rsi, prot=rdx, flags=r9) -> ptr | -1
+//      (T39 lite: MAP_PRIVATE|MAP_ANONYMOUS only, eager zero
+//      pages, per-thread bump arena at 0x38000000 + idx*8MiB;
+//      nonzero addr is a hint that must lie in the arena at/above
+//      the bump pointer)
+//  23  munmap(addr=rdi, len=rsi) -> 0 | -1 (T39; arena ranges
+//      only, frees faulted pages)
+//  everything else -> -1, errno = ENOSYS (38)
+//
+// Errno convention: failures return (u64)-1 and store the Linux
+// errno code (ENOENT=2, EBADF=9, ECHILD=10, EACCES=13, EFAULT=14,
+// EINVAL=22, ENOSYS=38) in the calling thread's slot+7 word;
+// successes leave errno unchanged (POSIX-style). User stacks live
+// at >= 0x40000000, inside user_range_ok's widened window.
+use "cpu.vl"
+use "../../mm/vfs.vl"
+use "../../drivers/serial.vl"
+use "../../drivers/rtc.vl"
+use "../../net/net.vl"
+use "../../mm/elfload.vl"
+
+extern act sched_exit_codes_base() -> u64
+extern act sched_heap_cur_base() -> u64
+extern act sched_mmap_cur_base() -> u64
+
+data SysRegs #packed {
+    user_rsp: u64
+    r15: u64
+    r14: u64
+    r13: u64
+    r12: u64
+    r11: u64
+    r10: u64
+    r9: u64
+    r8: u64
+    rbp: u64
+    rdi: u64
+    rsi: u64
+    rdx: u64
+    rcx: u64
+    rbx: u64
+    rax: u64
+}
+
+view act sched_exit_code(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_exit_codes_base() + idx * (8 as u64)) as @u64)
+}
+
+act sys_errno_set(code: u64) -> void {
+    let cur: u64 = sched_current_thread()
+    if cur < (8 as u64) {
+        volatile_write(sched_slot(cur) + 7, code)
+    }
+}
+
+act sys_fail(code: u64) -> u64 {
+    sys_errno_set(code)
+    return (0 as u64) - (1 as u64)
+}
+
+act sys_write_serial(buf: u64, len: u64) -> u64 {
+    if user_range_ok(buf, len) == false {
+        return sys_fail(14 as u64)
+    }
+    mut i: u64 = 0 as u64
+    smap_on()
+    loop i < len {
+        let ch: u8 = volatile_read((buf + i) as @u8)
+        serial_putc(ch)
+        i += 1
+    }
+    smap_off()
+    return len
+}
+
+// --- User heap: brk + mmap-lite (T39) --------------------------------------
+// Per-thread arenas inside the user window, clear of the ELF load
+// base (0x20000000) and the randomized stacks ([0x40000000,
+// 0x80000000)): heap 0x30000000 + idx*8MiB, mmap 0x38000000 +
+// idx*8MiB (8 MiB each, idx < 8).
+
+act sys_align_up(v: u64) -> u64 {
+    return (v + (4095 as u64)) & ~(4095 as u64)
+}
+
+act sys_arena_base(idx: u64, mmap_kind: bool) -> u64 {
+    if mmap_kind {
+        return (0x38000000 as u64) + idx * (8388608 as u64)
+    }
+    return (0x30000000 as u64) + idx * (8388608 as u64)
+}
+
+act sys_cur_get(base_fn: u64, cur: u64) -> u64 {
+    return volatile_read((base_fn + cur * (8 as u64)) as @u64)
+}
+
+act sys_cur_set(base_fn: u64, cur: u64, val: u64) -> void {
+    volatile_write((base_fn + cur * (8 as u64)) as @u64, val)
+}
+
+// Clear one leaf in the CURRENT address space, freeing its page
+// when present (brk/mmap arena pages are always ours). Lazy
+// demand PTEs (not-present tags) are simply cleared; empty
+// intermediate tables are left for AS teardown/reuse.
+act sys_unmap_page(va: u64) -> void {
+    let root: u64 = vmm_current_cr3()
+    let e4: u64 = tab_read(root, (va >> (39 as u64)) & (511 as u64))
+    if (e4 & (1 as u64)) == (0 as u64) {
+        return
+    }
+    let pdpt: u64 = e4 & phys_mask()
+    let e2: u64 = tab_read(pdpt, (va >> (30 as u64)) & (511 as u64))
+    if (e2 & (1 as u64)) == (0 as u64) or (e2 & (128 as u64)) != (0 as u64) {
+        return
+    }
+    let pd: u64 = e2 & phys_mask()
+    let e3: u64 = tab_read(pd, (va >> (21 as u64)) & (511 as u64))
+    if (e3 & (1 as u64)) == (0 as u64) or (e3 & (128 as u64)) != (0 as u64) {
+        return
+    }
+    let pt: u64 = e3 & phys_mask()
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    let pte: u64 = tab_read(pt, pt_idx)
+    if pte == (0 as u64) {
+        return
+    }
+    if (pte & (1 as u64)) != (0 as u64) {
+        // COW-aware free (T54-fork): shared pages drop a refcount
+        // instead of being freed under the other sharer.
+        vmm_free_user_leaf(pte)
+    }
+    tab_write(pt, pt_idx, 0 as u64)
+    invlpg(va)
+}
+
+act sys_unmap_range(va: u64, len: u64) -> void {
+    let end: u64 = sys_align_up(va + len)
+    mut cur: u64 = va & ~(4095 as u64)
+    loop cur < end {
+        sys_unmap_page(cur)
+        cur += 4096 as u64
+    }
+}
+
+extern act pipe_bufs_base() -> u64
+extern act pipe_ctrl_base() -> u64
+
+// Effective fd after per-thread stdio redirection (T54-pipes):
+// fds 0/1/2 consult fd_redir[current thread] first.
+act sys_eff_fd(fd: u64) -> u64 {
+    if fd >= (3 as u64) {
+        return fd
+    }
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) {
+        return fd
+    }
+    let r: u64 = volatile_read((fd_redir_base() + cur * (24 as u64) + fd * (8 as u64)) as @u64)
+    if r != (0 as u64) {
+        return r
+    }
+    return fd
+}
+
+view act pipe_field(slot: u64, off: u64) -> u64 {
+    return volatile_read((pipe_ctrl_base() + slot * (64 as u64) + off) as @u64)
+}
+
+view act pipe_set(slot: u64, off: u64, v: u64) -> void {
+    volatile_write((pipe_ctrl_base() + slot * (64 as u64) + off) as @u64, v)
+}
+
+act sys_pipe_read(fd: u64, dst: u64, max: u64, nonblock: bool) -> i64 {
+    let slot: u64 = (fd - (200 as u64)) / (2 as u64)
+    if slot >= (4 as u64) or pipe_field(slot, 32 as u64) == (0 as u64) {
+        return -9 as i64
+    }
+    if ((fd - (200 as u64)) % (2 as u64)) == (1 as u64) {
+        return -9 as i64
+    }
+    mut guard: u64 = 0 as u64
+    loop {
+        let wr: u64 = pipe_field(slot, 0 as u64)
+        let rd: u64 = pipe_field(slot, 8 as u64)
+        let avail: u64 = wr - rd
+        if avail > (0 as u64) {
+            mut n: u64 = avail
+            if n > max {
+                n = max
+            }
+            mut i: u64 = 0 as u64
+            loop i < n {
+                volatile_write((dst + i) as @u8, volatile_read((pipe_bufs_base() + slot * (4096 as u64) + ((rd + i) & (4095 as u64))) as @u8))
+                i += 1
+            }
+            pipe_set(slot, 8 as u64, rd + n)
+            return n as i64
+        }
+        if pipe_field(slot, 24 as u64) == (0 as u64) {
+            return 0 as i64
+        }
+        if nonblock {
+            return -11 as i64
+        }
+        sched_sleep(1 as u64)
+        guard += 1
+        if guard > (20000000 as u64) {
+            return 0 as i64
+        }
+    }
+    return 0 as i64
+}
+
+act sys_pipe_write(fd: u64, src: u64, len: u64) -> i64 {
+    let slot: u64 = (fd - (200 as u64)) / (2 as u64)
+    if slot >= (4 as u64) or pipe_field(slot, 32 as u64) == (0 as u64) {
+        return -9 as i64
+    }
+    if ((fd - (200 as u64)) % (2 as u64)) == (0 as u64) {
+        return -9 as i64
+    }
+    mut done: u64 = 0 as u64
+    mut guard: u64 = 0 as u64
+    loop done < len {
+        // No EPIPE gate on readers==0: in a pipeline the reader
+        // stage may not have dup2()d yet when the writer starts;
+        // EOF is driven by writers==0 on the read side instead.
+        // A full buffer blocks (bounded by the guard below).
+        let wr: u64 = pipe_field(slot, 0 as u64)
+        let rd: u64 = pipe_field(slot, 8 as u64)
+        let space: u64 = (4096 as u64) - (wr - rd)
+        if space > (0 as u64) {
+            mut n: u64 = space
+            if n > len - done {
+                n = len - done
+            }
+            mut i: u64 = 0 as u64
+            loop i < n {
+                volatile_write((pipe_bufs_base() + slot * (4096 as u64) + ((wr + i) & (4095 as u64))) as @u8, volatile_read((src + done + i) as @u8))
+                i += 1
+            }
+            pipe_set(slot, 0 as u64, wr + n)
+            done += n
+        } else {
+            sched_sleep(1 as u64)
+            guard += 1
+            if guard > (20000000 as u64) {
+                if done > (0 as u64) {
+                    return done as i64
+                }
+                return -11 as i64
+            }
+        }
+    }
+    return done as i64
+}
+
+act sys_pipe_close(fd: u64) -> i64 {
+    let slot: u64 = (fd - (200 as u64)) / (2 as u64)
+    if slot >= (4 as u64) or pipe_field(slot, 32 as u64) == (0 as u64) {
+        return -9 as i64
+    }
+    if ((fd - (200 as u64)) % (2 as u64)) == (1 as u64) {
+        let w: u64 = pipe_field(slot, 24 as u64)
+        if w > (0 as u64) {
+            pipe_set(slot, 24 as u64, w - (1 as u64))
+        }
+    } else {
+        let r: u64 = pipe_field(slot, 16 as u64)
+        if r > (0 as u64) {
+            pipe_set(slot, 16 as u64, r - (1 as u64))
+        }
+    }
+    if pipe_field(slot, 16 as u64) == (0 as u64) and pipe_field(slot, 24 as u64) == (0 as u64) {
+        pipe_set(slot, 32 as u64, 0 as u64)
+        pipe_set(slot, 0 as u64, 0 as u64)
+        pipe_set(slot, 8 as u64, 0 as u64)
+    }
+    return 0 as i64
+}
+
+act sys_do_brk(addr: u64) -> u64 {
+    let idx: u64 = sched_current_thread()
+    if idx >= (8 as u64) {
+        return sys_fail(22 as u64)
+    }
+    let base: u64 = sys_arena_base(idx, false)
+    let limit: u64 = base + (8388608 as u64)
+    mut cur: u64 = sys_cur_get(sched_heap_cur_base(), idx)
+    if cur == (0 as u64) {
+        cur = base
+        sys_cur_set(sched_heap_cur_base(), idx, cur)
+    }
+    if addr == (0 as u64) {
+        return cur
+    }
+    if addr < base {
+        return sys_fail(22 as u64)
+    }
+    if addr > limit {
+        return sys_fail(12 as u64)
+    }
+    if addr > cur {
+        let fl: u64 = (7 as u64) | ((1 as u64) << (63 as u64))
+        mut va: u64 = sys_align_up(cur)
+        let end: u64 = sys_align_up(addr)
+        loop va < end {
+            vmm_map_lazy_zero(va, fl)
+            va += 4096 as u64
+        }
+    } else if addr < cur {
+        sys_unmap_range(sys_align_up(addr), sys_align_up(cur) - sys_align_up(addr))
+    }
+    sys_cur_set(sched_heap_cur_base(), idx, addr)
+    return addr
+}
+
+act sys_do_mmap(regs: @SysRegs) -> u64 {
+    let idx: u64 = sched_current_thread()
+    if idx >= (8 as u64) {
+        return sys_fail(22 as u64)
+    }
+    let len: u64 = regs.rsi
+    if len == (0 as u64) {
+        return sys_fail(22 as u64)
+    }
+    if len > (8388608 as u64) {
+        return sys_fail(12 as u64)
+    }
+    let bytes: u64 = sys_align_up(len)
+    // MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20) only. Flags ride
+    // in r9: rcx is clobbered with the return RIP by `syscall`.
+    if (regs.r9 & (34 as u64)) != (34 as u64) {
+        return sys_fail(22 as u64)
+    }
+    let base: u64 = sys_arena_base(idx, true)
+    let limit: u64 = base + (8388608 as u64)
+    mut bump: u64 = sys_cur_get(sched_mmap_cur_base(), idx)
+    if bump == (0 as u64) {
+        bump = base
+    }
+    mut va: u64 = bump
+    if regs.rdi != (0 as u64) {
+        if (regs.rdi & (4095 as u64)) != (0 as u64) {
+            return sys_fail(22 as u64)
+        }
+        if regs.rdi < bump or regs.rdi > limit - bytes {
+            return sys_fail(22 as u64)
+        }
+        va = regs.rdi
+    } else if va > limit - bytes {
+        return sys_fail(12 as u64)
+    }
+    mut fl: u64 = (1 as u64) | (4 as u64)
+    if (regs.rdx & (2 as u64)) != (0 as u64) {
+        fl = fl | (2 as u64)
+    }
+    if (regs.rdx & (4 as u64)) == (0 as u64) {
+        fl = fl | ((1 as u64) << (63 as u64))
+    }
+    mut done: u64 = 0 as u64
+    let npages: u64 = bytes / (4096 as u64)
+    mut okm: bool = true
+    loop done < npages {
+        let pa: u64 = pmm_alloc_page()
+        if pa == (0 as u64) {
+            okm = false
+            done = npages
+        } else {
+            mut zi: u64 = 0 as u64
+            loop zi < (4096 as u64) {
+                volatile_write((pa + zi) as @u8, 0 as u8)
+                zi += 1
+            }
+            vmm_map(va + done * (4096 as u64), pa, fl)
+            done += 1
+        }
+    }
+    if okm == false {
+        sys_unmap_range(va, bytes)
+        return sys_fail(12 as u64)
+    }
+    if va + bytes > bump {
+        sys_cur_set(sched_mmap_cur_base(), idx, va + bytes)
+    }
+    return va
+}
+
+act sys_do_munmap(addr: u64, len: u64) -> u64 {
+    let idx: u64 = sched_current_thread()
+    if idx >= (8 as u64) {
+        return sys_fail(22 as u64)
+    }
+    if len == (0 as u64) or len > (8388608 as u64) or (addr & (4095 as u64)) != (0 as u64) {
+        return sys_fail(22 as u64)
+    }
+    let base: u64 = sys_arena_base(idx, true)
+    let limit: u64 = base + (8388608 as u64)
+    let bytes: u64 = sys_align_up(len)
+    if addr < base or addr > limit - bytes {
+        return sys_fail(22 as u64)
+    }
+    sys_unmap_range(addr, bytes)
+    return 0 as u64
+}
+
+// --- Signals + waitpid (T40) ----------------------------------------------
+// Delivery runs at syscall return (wrapper below) and on the
+// timer tick (cpu.vl sig_deliver_interrupt). waitpid children
+// are the main thread's launched threads (1..7); only thread 0
+// waits in this lite model. WNOHANG=1, WUNTRACED=2.
+
+act sys_wait_status_write(ptr: u64, status: u64, user_ptr: bool) -> void {
+    if ptr == (0 as u64) {
+        return
+    }
+    if user_ptr {
+        smap_on()
+        volatile_write(ptr as @u64, status)
+        smap_off()
+    } else {
+        volatile_write(ptr as @u64, status)
+    }
+}
+
+view act sys_waitpid(pid: i64, status_ptr: u64, opts: u64, user_ptr: bool) -> i64 {
+    if pid < (-1 as i64) or pid == (0 as i64) {
+        sys_errno_set(22 as u64)
+        return -1 as i64
+    }
+    if pid == (sched_current_thread() as i64) {
+        sys_errno_set(10 as u64)
+        return -1 as i64
+    }
+    if pid > (7 as i64) {
+        sys_errno_set(10 as u64)
+        return -1 as i64
+    }
+    mut any_child: bool = false
+    mut spins: u64 = 0 as u64
+    loop spins < (120000 as u64) {
+        mut idx: u64 = 1 as u64
+        loop idx <= (7 as u64) {
+            if pid == (-1 as i64) or (pid as u64) == idx {
+                let state: u64 = sched_thread_state(idx)
+                if state != (0 as u64) {
+                    any_child = true
+                    if state == (3 as u64) {
+                        let st: u64 = sched_exit_status(idx)
+                        sys_wait_status_write(status_ptr, st, user_ptr)
+                        sched_reap_one(idx)
+                        return idx as i64
+                    }
+                    if state == (5 as u64) and (opts & (2 as u64)) != (0 as u64) {
+                        let st2: u64 = (sig_stop_signo(idx) << (8 as u64)) | (127 as u64)
+                        sys_wait_status_write(status_ptr, st2, user_ptr)
+                        return idx as i64
+                    }
+                }
+            }
+            idx += 1
+        }
+        if any_child == false {
+            sys_errno_set(10 as u64)
+            return -1 as i64
+        }
+        if (opts & (1 as u64)) != (0 as u64) {
+            return 0 as i64
+        }
+        sched_sleep(5 as u64)
+        spins += 1
+    }
+    return 0 as i64
+}
+
+act sys_deliver_syscall(regs: @SysRegs) -> void {
+    let idx: u64 = sched_current_thread()
+    if idx >= (8 as u64) {
+        return
+    }
+    let signo: u64 = sig_next_pending(idx)
+    if signo == (0 as u64) {
+        return
+    }
+    mut handler: u64 = sig_handler_of(idx, signo)
+    if signo == (9 as u64) or signo == (19 as u64) {
+        handler = 0 as u64
+    }
+    if handler > (1 as u64) {
+        mut snap: SigFrame
+        snap.rax = regs.rax
+        snap.rbx = regs.rbx
+        snap.rcx = regs.rcx
+        snap.rdx = regs.rdx
+        snap.rsi = regs.rsi
+        snap.rdi = regs.rdi
+        snap.rbp = regs.rbp
+        snap.r8 = regs.r8
+        snap.r9 = regs.r9
+        snap.r10 = regs.r10
+        snap.r11 = regs.r11
+        snap.r12 = regs.r12
+        snap.r13 = regs.r13
+        snap.r14 = regs.r14
+        snap.r15 = regs.r15
+        snap.rsp = regs.user_rsp
+        snap.rip = regs.rcx
+        snap.rflags = regs.r11
+        snap.blocked = 0 as u64
+        snap.signo = 0 as u64
+        let new_rsp: u64 = sig_write_frame(idx, signo, sig_restorer_of(idx, signo), regs.user_rsp, @snap)
+        regs.rcx = handler
+        regs.user_rsp = new_rsp
+        regs.rdi = signo
+        return
+    }
+    if handler == (1 as u64) {
+        sig_pending_clear(idx, signo)
+        return
+    }
+    let actn: u64 = sig_default_action(signo)
+    if actn == (1 as u64) {
+        sig_pending_clear(idx, signo)
+        sig_mark_terminated(signo)
+        asm("int $0x20")
+        loop {
+            asm("sti")
+            asm("hlt")
+        }
+    }
+    if actn == (2 as u64) {
+        sig_pending_clear(idx, signo)
+        sig_stop_current(signo)
+        loop sched_thread_state(idx) != (1 as u64) {
+            asm("int $0x20")
+            asm("sti")
+            asm("hlt")
+        }
+        return
+    }
+    sig_pending_clear(idx, signo)
+}
+
+act sys_dispatch_inner(regs: @SysRegs) -> void {
+    let num: u64 = regs.rax
+    if num == (1 as u64) {
+        regs.rax = sys_write_serial(regs.rsi, regs.rdx)
+        return
+    }
+    if num == (2 as u64) {
+        let cur: u64 = sched_current_thread()
+        if cur < (8 as u64) {
+            volatile_write((sched_exit_codes_base() + cur * (8 as u64)) as @u64, regs.rdi)
+            volatile_write((sched_exit_stat_base() + cur * (8 as u64)) as @u64, (regs.rdi & (255 as u64)) << (8 as u64))
+            sched_mark_current_done()
+        }
+        serial_write("[user] prog exited code=")
+        klog_dec("", regs.rdi)
+        if cur == (0 as u64) {
+            asm("cli")
+            loop {
+                asm("hlt")
+            }
+        }
+        asm("int $0x20")
+        loop {
+            asm("sti")
+            asm("hlt")
+        }
+    }
+    if num == (3 as u64) {
+        if regs.rdx == (0 as u64) or regs.rdx > (23 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let fd: i64 = vfs_open_buf(regs.rsi as @u8, regs.rdx)
+        if fd < (0 as i64) {
+            regs.rax = sys_fail(2 as u64)
+            return
+        }
+        regs.rax = (fd as u64) + (3 as u64)
+        return
+    }
+    if num == (4 as u64) {
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let efd: u64 = sys_eff_fd(regs.rdi)
+        if efd >= (200 as u64) and efd <= (207 as u64) {
+            smap_on()
+            let pn: i64 = sys_pipe_read(efd, regs.rsi, regs.rdx, false)
+            smap_off()
+            regs.rax = sys_net_result(pn)
+            return
+        }
+        if efd == (0 as u64) {
+            serial_set_reader(sched_current_thread() as i64)
+            regs.rax = serial_read_buf(regs.rsi, regs.rdx)
+            return
+        }
+        if efd >= (100 as u64) {
+            let wr2: i64 = net_recv_wait(efd, false)
+            if wr2 < (0 as i64) {
+                regs.rax = sys_net_result(wr2)
+                return
+            }
+            smap_on()
+            let cn: i64 = net_copy_out(efd, regs.rsi, regs.rdx, 0 as u64)
+            smap_off()
+            regs.rax = sys_net_result(cn)
+            return
+        }
+        if efd < (3 as u64) or efd > (10 as u64) {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        let vfd: i64 = (efd - (3 as u64)) as i64
+        smap_on()
+        let n: u32 = vfs_read(vfd, regs.rsi, regs.rdx as u32)
+        smap_off()
+        regs.rax = n as u64
+        return
+    }
+    if num == (5 as u64) {
+        if regs.rdi >= (200 as u64) and regs.rdi <= (207 as u64) {
+            regs.rax = sys_net_result(sys_pipe_close(regs.rdi))
+            return
+        }
+        if regs.rdi >= (100 as u64) {
+            regs.rax = sys_net_result(net_close(regs.rdi))
+            return
+        }
+        if regs.rdi < (3 as u64) {
+            let curc: u64 = sched_current_thread()
+            if curc < (8 as u64) {
+                volatile_write((fd_redir_base() + curc * (24 as u64) + regs.rdi * (8 as u64)) as @u64, 0 as u64)
+            }
+            regs.rax = 0 as u64
+            return
+        }
+        if regs.rdi > (10 as u64) {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        vfs_close((regs.rdi - (3 as u64)) as i64)
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (6 as u64) {
+        sched_yield()
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (7 as u64) {
+        sched_sleep(regs.rdi)
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (8 as u64) {
+        regs.rax = rtc_epoch()
+        return
+    }
+    if num == (9 as u64) {
+        regs.rax = sched_current_thread()
+        return
+    }
+    if num == (10 as u64) {
+        let efdw: u64 = sys_eff_fd(regs.rdi)
+        if efdw == (1 as u64) or efdw == (2 as u64) {
+            regs.rax = sys_write_serial(regs.rsi, regs.rdx)
+            return
+        }
+        if efdw >= (200 as u64) and efdw <= (207 as u64) {
+            if user_range_ok(regs.rsi, regs.rdx) == false {
+                regs.rax = sys_fail(14 as u64)
+                return
+            }
+            smap_on()
+            let pwn: i64 = sys_pipe_write(efdw, regs.rsi, regs.rdx)
+            smap_off()
+            regs.rax = sys_net_result(pwn)
+            return
+        }
+        if efdw >= (100 as u64) {
+            if user_range_ok(regs.rsi, regs.rdx) == false {
+                regs.rax = sys_fail(14 as u64)
+                return
+            }
+            smap_on()
+            let sn: i64 = net_send_k(efdw, regs.rsi, regs.rdx)
+            smap_off()
+            regs.rax = sys_net_result(sn)
+            return
+        }
+        if efdw < (3 as u64) or efdw > (1000000 as u64) {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let vfd2: i64 = (efdw - (3 as u64)) as i64
+        if vfd2 >= (8 as i64) {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        smap_on()
+        let nw: u32 = vfs_write(vfd2, regs.rsi, regs.rdx as u32)
+        smap_off()
+        regs.rax = nw as u64
+        return
+    }
+    if num == (11 as u64) {
+        let cur2: u64 = sched_current_thread()
+        if cur2 < (8 as u64) {
+            regs.rax = volatile_read(sched_slot(cur2) + 7)
+        } else {
+            regs.rax = 0 as u64
+        }
+        return
+    }
+    if num == (21 as u64) {
+        regs.rax = sys_do_brk(regs.rdi)
+        return
+    }
+    if num == (22 as u64) {
+        regs.rax = sys_do_mmap(regs)
+        return
+    }
+    if num == (23 as u64) {
+        regs.rax = sys_do_munmap(regs.rdi, regs.rsi)
+        return
+    }
+    if num == (12 as u64) {
+        // console_mode(cooked=rdi, echo=rsi) -> old packed mode
+        // (T43: cooked=1 assembles lines before reads return).
+        if regs.rdi > (1 as u64) or regs.rsi > (1 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        regs.rax = serial_set_mode(regs.rdi, regs.rsi)
+        return
+    }
+    if num == (16 as u64) {
+        // sigreturn: restore the frame written at delivery.
+        let idxr: u64 = sched_current_thread()
+        let frame_va: u64 = regs.user_rsp - (168 as u64)
+        if idxr >= (8 as u64) or user_range_ok(frame_va, (160 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let fp: @SigFrame = frame_va as @SigFrame
+        smap_on()
+        mut saved_blocked: u64 = fp.blocked
+        regs.rax = fp.rax
+        regs.rbx = fp.rbx
+        regs.rcx = fp.rip
+        regs.rdx = fp.rdx
+        regs.rsi = fp.rsi
+        regs.rdi = fp.rdi
+        regs.rbp = fp.rbp
+        regs.r8 = fp.r8
+        regs.r9 = fp.r9
+        regs.r10 = fp.r10
+        regs.r11 = fp.rflags
+        regs.r12 = fp.r12
+        regs.r13 = fp.r13
+        regs.r14 = fp.r14
+        regs.r15 = fp.r15
+        regs.user_rsp = fp.rsp
+        smap_off()
+        sig_blocked_set(idxr, saved_blocked)
+        return
+    }
+    if num == (17 as u64) {
+        // sigprocmask(how=rdi, set_ptr=rsi, oset_ptr=rdx); the mask
+        // is one u64 by pointer (lite ABI). KILL/STOP stripped.
+        let idxp: u64 = sched_current_thread()
+        if idxp >= (8 as u64) or regs.rdi > (2 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if regs.rsi != (0 as u64) and user_range_ok(regs.rsi, (8 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        if regs.rdx != (0 as u64) and user_range_ok(regs.rdx, (8 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        mut setm: u64 = 0 as u64
+        if regs.rsi != (0 as u64) {
+            smap_on()
+            setm = volatile_read(regs.rsi as @u64)
+            smap_off()
+        }
+        let oldm: u64 = sig_blocked_get(idxp)
+        mut newm: u64 = oldm
+        if regs.rdi == (0 as u64) {
+            newm = oldm | setm
+        } else if regs.rdi == (1 as u64) {
+            newm = oldm & ~setm
+        } else {
+            newm = setm
+        }
+        sig_blocked_set(idxp, newm)
+        if regs.rdx != (0 as u64) {
+            smap_on()
+            volatile_write(regs.rdx as @u64, oldm)
+            smap_off()
+        }
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (18 as u64) {
+        let kr: i64 = sig_send(regs.rdi as i64, regs.rsi)
+        if kr < (0 as i64) {
+            regs.rax = (0 as u64) - (1 as u64)
+        } else {
+            regs.rax = 0 as u64
+        }
+        return
+    }
+    if num == (19 as u64) {
+        if regs.rsi != (0 as u64) and user_range_ok(regs.rsi, (8 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let wr: i64 = sys_waitpid(regs.rdi as i64, regs.rsi, regs.rdx, true)
+        if wr < (0 as i64) {
+            regs.rax = (0 as u64) - (1 as u64)
+        } else {
+            regs.rax = wr as u64
+        }
+        return
+    }
+    if num == (20 as u64) {
+        // sigaction(signo=rdi, act=rsi, oact=rdx); struct is
+        // {handler, flags, restorer, mask} (4 u64s, lite ABI).
+        let idxa: u64 = sched_current_thread()
+        if idxa >= (8 as u64) or regs.rdi < (1 as u64) or regs.rdi > (31 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if regs.rsi != (0 as u64) and user_range_ok(regs.rsi, (32 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        if regs.rdx != (0 as u64) and user_range_ok(regs.rdx, (32 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        mut nh: u64 = 0 as u64
+        mut nf: u64 = 0 as u64
+        mut nr: u64 = 0 as u64
+        mut nm: u64 = 0 as u64
+        if regs.rsi != (0 as u64) {
+            smap_on()
+            nh = volatile_read(regs.rsi as @u64)
+            nf = volatile_read((regs.rsi + (8 as u64)) as @u64)
+            nr = volatile_read((regs.rsi + (16 as u64)) as @u64)
+            nm = volatile_read((regs.rsi + (24 as u64)) as @u64)
+            smap_off()
+        }
+        if nh != (0 as u64) and nh != (1 as u64) and user_range_ok(nh, (1 as u64)) == false {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if nr != (0 as u64) and user_range_ok(nr, (1 as u64)) == false {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        let o_h: u64 = sig_handler_of(idxa, regs.rdi)
+        let o_f: u64 = sig_flags_of(idxa, regs.rdi)
+        let o_r: u64 = sig_restorer_of(idxa, regs.rdi)
+        let o_m: u64 = sig_sa_mask_of(idxa, regs.rdi)
+        if regs.rsi != (0 as u64) {
+            sig_set_handler(idxa, regs.rdi, nh, nf, nr, nm)
+        }
+        if regs.rdx != (0 as u64) {
+            smap_on()
+            volatile_write(regs.rdx as @u64, o_h)
+            volatile_write((regs.rdx + (8 as u64)) as @u64, o_f)
+            volatile_write((regs.rdx + (16 as u64)) as @u64, o_r)
+            volatile_write((regs.rdx + (24 as u64)) as @u64, o_m)
+            smap_off()
+        }
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (24 as u64) {
+        regs.rax = sys_net_result(net_socket(regs.rdi, regs.rsi, regs.rdx))
+        return
+    }
+    if num == (25 as u64) or num == (26 as u64) {
+        if regs.rsi == (0 as u64) or user_range_ok(regs.rsi, (16 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        smap_on()
+        let fam: u64 = volatile_read(regs.rsi as @u16) as u64
+        let ip: u64 = sys_sa_ip(regs.rsi + (4 as u64))
+        let port: u64 = sys_sa_port(regs.rsi + (2 as u64))
+        smap_off()
+        if fam != (2 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if num == (25 as u64) {
+            regs.rax = sys_net_result(net_bind(regs.rdi, ip, port))
+        } else {
+            regs.rax = sys_net_result(net_connect(regs.rdi, ip, port))
+        }
+        return
+    }
+    if num == (27 as u64) {
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        mut dip: u64 = 0 as u64
+        mut dport: u64 = 0 as u64
+        if regs.r8 != (0 as u64) {
+            if user_range_ok(regs.r8, (16 as u64)) == false {
+                regs.rax = sys_fail(14 as u64)
+                return
+            }
+            smap_on()
+            dip = sys_sa_ip(regs.r8 + (4 as u64))
+            dport = sys_sa_port(regs.r8 + (2 as u64))
+            smap_off()
+        }
+        smap_on()
+        let sn2: i64 = net_sendto_k(regs.rdi, regs.rsi, regs.rdx, dip, dport)
+        smap_off()
+        regs.rax = sys_net_result(sn2)
+        return
+    }
+    if num == (28 as u64) {
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let nb2: bool = (regs.r10 & (64 as u64)) != (0 as u64)
+        let wr3: i64 = net_recv_wait(regs.rdi, nb2)
+        if wr3 < (0 as i64) {
+            regs.rax = sys_net_result(wr3)
+            return
+        }
+        smap_on()
+        let cn2: i64 = net_copy_out(regs.rdi, regs.rsi, regs.rdx, regs.r8)
+        smap_off()
+        regs.rax = sys_net_result(cn2)
+        return
+    }
+    if num == (29 as u64) {
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        let efds: u64 = sys_eff_fd(regs.rdi)
+        if efds >= (200 as u64) and efds <= (207 as u64) {
+            smap_on()
+            let pwn2: i64 = sys_pipe_write(efds, regs.rsi, regs.rdx)
+            smap_off()
+            regs.rax = sys_net_result(pwn2)
+            return
+        }
+        smap_on()
+        let sn3: i64 = net_send_k(regs.rdi, regs.rsi, regs.rdx)
+        smap_off()
+        regs.rax = sys_net_result(sn3)
+        return
+    }
+    if num == (30 as u64) {
+        let efdr: u64 = sys_eff_fd(regs.rdi)
+        if efdr >= (200 as u64) and efdr <= (207 as u64) {
+            if user_range_ok(regs.rsi, regs.rdx) == false {
+                regs.rax = sys_fail(14 as u64)
+                return
+            }
+            let nbp: bool = (regs.r10 & (64 as u64)) != (0 as u64)
+            smap_on()
+            let ppn: i64 = sys_pipe_read(efdr, regs.rsi, regs.rdx, nbp)
+            smap_off()
+            regs.rax = sys_net_result(ppn)
+            return
+        }
+        if efdr >= (100 as u64) {
+            if user_range_ok(regs.rsi, regs.rdx) == false {
+                regs.rax = sys_fail(14 as u64)
+                return
+            }
+            let nb3: bool = (regs.r10 & (64 as u64)) != (0 as u64)
+            let wr4: i64 = net_recv_wait(efdr, nb3)
+            if wr4 < (0 as i64) {
+                regs.rax = sys_net_result(wr4)
+                return
+            }
+            smap_on()
+            let cn3: i64 = net_copy_out(efdr, regs.rsi, regs.rdx, 0 as u64)
+            smap_off()
+            regs.rax = sys_net_result(cn3)
+            return
+        }
+        regs.rax = sys_fail(9 as u64)
+        return
+    }
+    if num == (31 as u64) {
+        // spawn(path=rsi, len=rdx) -> child slot (T54): copies the
+        // name to a kernel buffer, then launcher_exec_buf. Child
+        // gets empty argv (lite); parent waits via waitpid (19).
+        if regs.rdx == (0 as u64) or regs.rdx > (23 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        mut namebuf: [24]u8
+        smap_on()
+        mut ni: u64 = 0 as u64
+        loop ni < regs.rdx {
+            namebuf[ni as i32] = volatile_read((regs.rsi + ni) as @u8)
+            ni += 1
+        }
+        smap_off()
+        let child: i64 = launcher_exec_buf(@namebuf[0], regs.rdx, sched_current_cpu())
+        if child >= (0 as i64) {
+            sched_set_parent(child as u64, sched_current_thread())
+        }
+        regs.rax = sys_net_result(child)
+        return
+    }
+    if num == (35 as u64) {
+        // fork() (T54): clone AS COW; parent gets child slot,
+        // child frame patched below with rax=0 and parent GP regs.
+        let child2: i64 = sched_fork_prepare(regs.rcx, regs.user_rsp, regs.r11, sched_current_cpu())
+        if child2 < (0 as i64) {
+            regs.rax = sys_fail(12 as u64)
+            return
+        }
+        let cframe: @Regs = volatile_read(sched_slot(child2 as u64)) as @Regs
+        cframe.rax = 0 as u64
+        cframe.rbx = regs.rbx
+        cframe.rdx = regs.rdx
+        cframe.rsi = regs.rsi
+        cframe.rdi = regs.rdi
+        cframe.rbp = regs.rbp
+        cframe.r8 = regs.r8
+        cframe.r9 = regs.r9
+        cframe.r10 = regs.r10
+        cframe.r12 = regs.r12
+        cframe.r13 = regs.r13
+        cframe.r14 = regs.r14
+        cframe.r15 = regs.r15
+        regs.rax = child2 as u64
+        return
+    }
+    if num == (32 as u64) {
+        // getdents(buf=rsi, len=rdx) -> bytes (T54-shell)
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        smap_on()
+        let gn: u64 = vfs_getdents(regs.rsi, regs.rdx)
+        smap_off()
+        regs.rax = gn
+        return
+    }
+    if num == (33 as u64) {
+        // creat(name=rsi, len=rdx) -> fd+3 (T54-plan P4):
+        // reserves a 64 KiB extent; pair with ftruncate (34).
+        if regs.rdx == (0 as u64) or regs.rdx > (23 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        smap_on()
+        let cfd: i64 = vfs_create_buf(regs.rsi as @u8, regs.rdx, 65536 as u32)
+        smap_off()
+        if cfd < (0 as i64) {
+            regs.rax = sys_fail(28 as u64)
+            return
+        }
+        regs.rax = (cfd as u64) + (3 as u64)
+        return
+    }
+    if num == (34 as u64) {
+        // ftruncate(fd=rdi, len=rsi) -> 0 (T54-plan P4)
+        if regs.rdi < (3 as u64) or regs.rdi > (10 as u64) {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        if vfs_truncate((regs.rdi - (3 as u64)) as i64, regs.rsi) {
+            regs.rax = 0 as u64
+        } else {
+            regs.rax = sys_fail(22 as u64)
+        }
+        return
+    }
+    if num == (36 as u64) {
+        // pipe2(fds=rsi) -> 0 (T54-pipes): fds are 200+2i / 201+2i.
+        if user_range_ok(regs.rsi, (8 as u64)) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        mut pslot: i64 = -1 as i64
+        mut pi: u64 = 0 as u64
+        loop pi < (4 as u64) and pslot < (0 as i64) {
+            if pipe_field(pi, 32 as u64) == (0 as u64) {
+                pslot = pi as i64
+            }
+            pi += 1
+        }
+        if pslot < (0 as i64) {
+            regs.rax = sys_fail(24 as u64)
+            return
+        }
+        let ps: u64 = pslot as u64
+        pipe_set(ps, 0 as u64, 0 as u64)
+        pipe_set(ps, 8 as u64, 0 as u64)
+        pipe_set(ps, 16 as u64, 1 as u64)
+        pipe_set(ps, 24 as u64, 1 as u64)
+        pipe_set(ps, 32 as u64, 1 as u64)
+        smap_on()
+        volatile_write(regs.rsi as @u32, ((200 as u64) + ps * (2 as u64)) as u32)
+        volatile_write((regs.rsi + (4 as u64)) as @u32, ((201 as u64) + ps * (2 as u64)) as u32)
+        smap_off()
+        regs.rax = 0 as u64
+        return
+    }
+    if num == (37 as u64) {
+        // dup2(old=rdi, new=rsi) (T54-pipes): new must be 0/1/2;
+        // redirects this thread's stdio slot to the old fd.
+        let oldfd: u64 = regs.rdi
+        let newfd: u64 = regs.rsi
+        if newfd >= (3 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        mut okv: bool = false
+        if oldfd < (3 as u64) {
+            okv = true
+        } else if oldfd <= (10 as u64) {
+            okv = true
+        } else if oldfd >= (100 as u64) and oldfd <= (103 as u64) {
+            okv = true
+        } else if oldfd >= (200 as u64) and oldfd <= (207 as u64) {
+            let pslot2: u64 = (oldfd - (200 as u64)) / (2 as u64)
+            if pipe_field(pslot2, 32 as u64) != (0 as u64) {
+                okv = true
+            }
+        }
+        if okv == false {
+            regs.rax = sys_fail(9 as u64)
+            return
+        }
+        let curd: u64 = sched_current_thread()
+        if curd >= (8 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        if oldfd >= (200 as u64) and oldfd <= (207 as u64) {
+            let pslot3: u64 = (oldfd - (200 as u64)) / (2 as u64)
+            if ((oldfd - (200 as u64)) % (2 as u64)) == (1 as u64) {
+                pipe_set(pslot3, 24 as u64, pipe_field(pslot3, 24 as u64) + (1 as u64))
+            } else {
+                pipe_set(pslot3, 16 as u64, pipe_field(pslot3, 16 as u64) + (1 as u64))
+            }
+        }
+        volatile_write((fd_redir_base() + curd * (24 as u64) + newfd * (8 as u64)) as @u64, oldfd)
+        regs.rax = newfd
+        return
+    }
+    serial_write("[sys] unknown syscall ")
+    klog_dec("\r\n", num)
+    regs.rax = sys_fail(38 as u64)
+}
+
+act sys_net_result(r: i64) -> u64 {
+    if r < (0 as i64) {
+        sys_errno_set((0 - r) as u64)
+        return (0 as u64) - (1 as u64)
+    }
+    return r as u64
+}
+
+act sys_sa_ip(ptr: u64) -> u64 {
+    let a: u64 = volatile_read(ptr as @u8) as u64
+    let b: u64 = volatile_read((ptr + (1 as u64)) as @u8) as u64
+    let c: u64 = volatile_read((ptr + (2 as u64)) as @u8) as u64
+    let d: u64 = volatile_read((ptr + (3 as u64)) as @u8) as u64
+    return (a << (24 as u64)) | (b << (16 as u64)) | (c << (8 as u64)) | d
+}
+
+act sys_sa_port(ptr: u64) -> u64 {
+    let hi: u64 = volatile_read(ptr as @u8) as u64
+    let lo: u64 = volatile_read((ptr + (1 as u64)) as @u8) as u64
+    return (hi << (8 as u64)) | lo
+}
+
+// Wrapper: run the syscall, then deliver any pending signal
+// (T40) by redirecting the return path (rcx/rsp in SysRegs are
+// honored by ring3.S, which now reloads user rsp from the slot).
+act syscall_dispatch(regs: @SysRegs) -> void {
+    let orig: u64 = regs.rax
+    wd_kick()
+    sys_dispatch_inner(regs)
+    if orig == (2 as u64) {
+        return
+    }
+    sys_deliver_syscall(regs)
+}

@@ -1,0 +1,968 @@
+// elfload.vl — load a user ELF64 executable from ATA disk (M8).
+//
+// File layout on the test disk (tests/make_disk.py): ELF size as u32
+// at sector 2 word 0, ELF bytes at LBA 8. The loader reads the file
+// into a contiguous PMM buffer (identity-mapped, so buffer VA == PA),
+// parses the ELF64 header, maps each PT_LOAD segment into USER pages
+// via vmm_map, copies filesz bytes, zeroes the memsz tail, allocates
+// an 8-page randomized stack with guard page (T27/T28), and records the entry
+// point for enter_user_mode. Static EXEC (ET_EXEC) x86-64 only;
+// no interpreter, no relocations (spike-grade by design).
+use "../drivers/serial.vl"
+use "../drivers/ata.vl"
+use "pmm.vl"
+use "vmm.vl"
+use "vfs.vl"
+
+mut g_elf_entry: u64 = 0 as u64
+mut g_elf_stack_top: u64 = 0 as u64
+mut g_elf_stack_base: u64 = 0 as u64
+mut g_elf_loads: u64 = 0 as u64
+mut g_elf_buf: u64 = 0 as u64
+mut g_elf_buf_pages: u64 = 0 as u64
+
+// Load-placement entropy (T27): TSC mixed with a per-load counter.
+act elf_entropy() -> u64 {
+    mut lo: u32 = 0 as u32
+    mut hi: u32 = 0 as u32
+    asm("rdtsc" : "=a"(lo), "=d"(hi))
+    g_elf_loads += 1
+    return (((hi as u64) << (32 as u64)) | (lo as u64)) ^ (g_elf_loads * (0x9E3779B97F4A7C15 as u64))
+}
+
+view act elf_entry() -> u64 {
+    return g_elf_entry
+}
+
+view act elf_stack_top() -> u64 {
+    return g_elf_stack_top
+}
+
+view act elf_stack_base() -> u64 {
+    return g_elf_stack_base
+}
+
+act elf_rd8(addr: u64) -> u8 {
+    return volatile_read(addr as @u8)
+}
+
+act elf_rd16(addr: u64) -> u16 {
+    return volatile_read(addr as @u16)
+}
+
+act elf_rd32(addr: u64) -> u32 {
+    return volatile_read(addr as @u32)
+}
+
+act elf_rd64(addr: u64) -> u64 {
+    return volatile_read(addr as @u64)
+}
+
+act elf_align_up(v: u64) -> u64 {
+    return (v + (4095 as u64)) & ~(4095 as u64)
+}
+
+act elf_align_down(v: u64) -> u64 {
+    return v & ~(4095 as u64)
+}
+
+view act elf_load_from_disk(lba: u32) -> bool {
+    let size: u64 = ata_read_word(2 as u32, 0 as u32) as u64
+    let size_hi: u64 = ata_read_word(2 as u32, 1 as u32) as u64
+    let total_size: u64 = size | (size_hi << (16 as u64))
+    return elf_load_at(lba, total_size)
+}
+
+// Load an ELF of explicit size from lba into the CURRENT address
+// space (segments mapped USER). Callers with per-thread ASs switch
+// CR3 to the target AS around this call (multi_test, M19).
+view act elf_load_at(lba: u32, total_size: u64) -> bool {
+    return elf_load_argv(lba, total_size, "", "")
+}
+
+view act elf_load_at_env(lba: u32, total_size: u64, arg0: string, arg1: string, env0: string) -> bool {
+    return elf_load_argv_env(lba, total_size, arg0, arg1, env0)
+}
+
+act elf_copy_str(dst: u64, s: string) -> void {
+    mut i: i32 = 0
+    loop i < 64 {
+        let c: u8 = s[i]
+        volatile_write((dst + (i as u64)) as @u8, c)
+        if c == (0 as u8) {
+            i = 64
+        } else {
+            i += 1
+        }
+    }
+}
+
+// Load with an initial-process stack (M22): at entry, rsp points at
+// [argc, argv0, argv1?, NULL] with strings at the top of the stack
+// page (arg0 at top-64, arg1 at top-32). argc=1 when arg1 is empty.
+// Shared core (T36): parse + map an ELF already resident in buf
+// (callers own the buffer lifetime and free it after return).
+act elf_stack_str_len(s: string) -> u64 {
+    mut i: u64 = 0 as u64
+    loop i < (2048 as u64) and s[i as i32] != (0 as u8) {
+        i += 1
+    }
+    return i
+}
+
+act elf_copy_str_n(dst: u64, s: string, len: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i <= len {
+        volatile_write((dst + i) as @u8, s[i as i32])
+        i += 1
+    }
+}
+
+act elf_load_core(buf: u64, total_size: u64, arg0: string, arg1: string, env0: string) -> bool {
+    klog_dec("[elf] file size=", total_size)
+    if total_size < (64 as u64) {
+        serial_write("[elf] file too small\r\n")
+        return false
+    }
+    // ELF64 header checks
+    if elf_rd8(buf) != (0x7F as u8) or elf_rd8(buf + (1 as u64)) != (69 as u8) or elf_rd8(buf + (2 as u64)) != (76 as u8) or elf_rd8(buf + (3 as u64)) != (70 as u8) {
+        serial_write("[elf] bad magic\r\n")
+        return false
+    }
+    if elf_rd8(buf + (4 as u64)) != (2 as u8) {
+        serial_write("[elf] not ELFCLASS64\r\n")
+        return false
+    }
+    if elf_rd8(buf + (5 as u64)) != (1 as u8) {
+        serial_write("[elf] not little-endian\r\n")
+        return false
+    }
+    // T42: ET_EXEC (bias 0) and ET_DYN (randomized bias in
+    // [0x20000000, 0x21000000), image must fit below the brk
+    // heap arena at 0x30000000).
+    mut is_dyn: bool = false
+    mut bias: u64 = 0 as u64
+    if elf_rd16(buf + (16 as u64)) == (3 as u16) {
+        is_dyn = true
+        bias = (0x20000000 as u64) + (elf_entropy() % (16 as u64)) * (1048576 as u64)
+    } else if elf_rd16(buf + (16 as u64)) != (2 as u16) {
+        serial_write("[elf] not ET_EXEC/ET_DYN\r\n")
+        return false
+    }
+    if elf_rd16(buf + (18 as u64)) != (62 as u16) {
+        serial_write("[elf] not x86-64\r\n")
+        return false
+    }
+    mut entry: u64 = elf_rd64(buf + (24 as u64))
+    let phoff: u64 = elf_rd64(buf + (32 as u64))
+    let phentsize: u64 = elf_rd16(buf + (54 as u64)) as u64
+    let phnum: u64 = elf_rd16(buf + (56 as u64)) as u64
+    if phentsize != (56 as u64) or phnum > (64 as u64) {
+        serial_write("[elf] bad phdr table\r\n")
+        return false
+    }
+    // T38 hardening: ELF header size + phdr table must lie inside
+    // the file (no reads past total_size, no phoff wrap).
+    if elf_rd16(buf + (52 as u64)) != (64 as u16) {
+        serial_write("[elf] bad ehsize\r\n")
+        return false
+    }
+    if phnum == (0 as u64) or phoff == (0 as u64) or phoff > total_size or phnum * phentsize > total_size - phoff {
+        serial_write("[elf] phdr table beyond file\r\n")
+        return false
+    }
+    klog_hex64("[elf] entry=", entry)
+    mut loaded: u64 = 0 as u64
+    mut entry_ok: bool = false
+    mut max_end: u64 = 0 as u64
+    mut phdr_va: u64 = 0 as u64
+    mut seg_lo: [64]u64
+    mut seg_hi: [64]u64
+    mut seg_pa: [64]u64
+    mut dyn_off: u64 = 0 as u64
+    mut dyn_sz: u64 = 0 as u64
+    mut idx: u64 = 0 as u64
+    loop idx < phnum {
+        let off: u64 = phoff + idx * phentsize
+        let ptype: u32 = elf_rd32(buf + off)
+        let p_flags: u32 = elf_rd32(buf + off + (4 as u64))
+        if ptype == (2 as u32) {
+            dyn_off = elf_rd64(buf + off + (8 as u64))
+            dyn_sz = elf_rd64(buf + off + (32 as u64))
+            if dyn_off > total_size or dyn_sz > total_size - dyn_off {
+                serial_write("[elf] PT_DYNAMIC beyond file\r\n")
+                return false
+            }
+        }
+        if ptype == (1 as u32) {
+            let p_offset: u64 = elf_rd64(buf + off + (8 as u64))
+            let p_vaddr: u64 = elf_rd64(buf + off + (16 as u64))
+            let p_filesz: u64 = elf_rd64(buf + off + (32 as u64))
+            let p_memsz: u64 = elf_rd64(buf + off + (40 as u64))
+            let p_align: u64 = elf_rd64(buf + off + (48 as u64))
+            if p_memsz == (0 as u64) {
+                idx += 1
+                continue
+            }
+            // T38 hardening: wrap-safe file bounds, filesz<=memsz,
+            // p_align power-of-two + congruence, memsz cap, segment
+            // inside the user window, no W+X segment.
+            if p_offset > total_size or p_filesz > total_size - p_offset {
+                serial_write("[elf] segment beyond file\r\n")
+                return false
+            }
+            if p_filesz > p_memsz {
+                serial_write("[elf] filesz exceeds memsz\r\n")
+                return false
+            }
+            if p_memsz > (268435456 as u64) {
+                serial_write("[elf] segment too large\r\n")
+                return false
+            }
+            if p_align > (1 as u64) {
+                if (p_align & (p_align - (1 as u64))) != (0 as u64) {
+                    serial_write("[elf] p_align not power of two\r\n")
+                    return false
+                }
+                if (p_vaddr % p_align) != (p_offset % p_align) {
+                    serial_write("[elf] p_align congruence violated\r\n")
+                    return false
+                }
+            }
+            if (p_flags & (2 as u32)) != (0 as u32) and (p_flags & (1 as u32)) != (0 as u32) {
+                serial_write("[elf] writable+executable segment\r\n")
+                return false
+            }
+            if is_dyn and p_vaddr > (268435456 as u64) {
+                serial_write("[elf] ET_DYN image VA span too large\r\n")
+                return false
+            }
+            let eff_vaddr: u64 = p_vaddr + bias
+            if eff_vaddr < (0x20000000 as u64) or eff_vaddr > (0x80000000 as u64) - p_memsz {
+                serial_write("[elf] segment outside user window\r\n")
+                return false
+            }
+            if is_dyn and eff_vaddr > (0x30000000 as u64) - p_memsz {
+                serial_write("[elf] ET_DYN segment beyond bias window\r\n")
+                return false
+            }
+            // Segment permissions from p_flags (T5): USER always;
+            // RW iff PF_W; NX iff !PF_X. Copies go via PHYSICAL
+            // addresses (identity supervisor pages) so SMAP needs
+            // no stac dance in the loader.
+            mut seg_flags: u64 = (1 as u64) | (4 as u64)
+            if (p_flags & (2 as u32)) != (0 as u32) {
+                seg_flags = seg_flags | (2 as u64)
+            }
+            if (p_flags & (1 as u32)) == (0 as u32) {
+                seg_flags = seg_flags | ((1 as u64) << (63 as u64))
+            }
+            let va_start: u64 = elf_align_down(eff_vaddr)
+            let va_end: u64 = elf_align_up(eff_vaddr + p_memsz)
+            // T38: reject page-range overlap with earlier segments.
+            mut segi: u64 = 0 as u64
+            mut overlaps: bool = false
+            loop segi < loaded {
+                if va_start < seg_hi[segi as i32] and seg_lo[segi as i32] < va_end {
+                    overlaps = true
+                }
+                segi += 1
+            }
+            if overlaps {
+                serial_write("[elf] overlapping segments\r\n")
+                return false
+            }
+            seg_lo[loaded as i32] = va_start
+            seg_hi[loaded as i32] = va_end
+            if phdr_va == (0 as u64) and phoff >= p_offset and phoff < p_offset + p_filesz {
+                phdr_va = bias + p_vaddr + (phoff - p_offset)
+            }
+            mut first_pa: u64 = 0 as u64
+            mut va: u64 = va_start
+            // Map + fill PER PAGE (T54-shell): segment pages are
+            // allocated one at a time and are NOT contiguous
+            // (a PS split allocates the PT page between segment
+            // pages) — a linear copy from first_pa would corrupt
+            // the page tables on multi-page segments.
+            loop va < va_end {
+                let pa: u64 = pmm_alloc_page()
+                if pa == (0 as u64) {
+                    serial_write("[elf] out of memory mapping segment\r\n")
+                    return false
+                }
+                if va == va_start {
+                    first_pa = pa
+                }
+                if vmm_map(va, pa, seg_flags) == false {
+                    serial_write("[elf] vmm_map failed\r\n")
+                    return false
+                }
+                // File offset range covered by this page.
+                let file_lo: i64 = (va as i64) - (eff_vaddr as i64)
+                let file_hi: i64 = file_lo + (4096 as i64)
+                mut copy_lo: i64 = file_lo
+                if copy_lo < (0 as i64) {
+                    copy_lo = 0 as i64
+                }
+                mut copy_hi: i64 = file_hi
+                if copy_hi > (p_filesz as i64) {
+                    copy_hi = p_filesz as i64
+                }
+                mut ci: i64 = copy_lo
+                loop ci < copy_hi {
+                    let byte: u8 = elf_rd8(buf + p_offset + (ci as u64))
+                    volatile_write((pa + ((ci - file_lo) as u64)) as @u8, byte)
+                    ci += 1
+                }
+                // Zero-fill the part of this page past filesz.
+                mut zero_lo: i64 = file_lo
+                if zero_lo < (p_filesz as i64) {
+                    zero_lo = p_filesz as i64
+                }
+                mut zero_hi: i64 = file_hi
+                if zero_hi > (p_memsz as i64) {
+                    zero_hi = p_memsz as i64
+                }
+                mut zi: i64 = zero_lo
+                loop zi < zero_hi {
+                    volatile_write((pa + ((zi - file_lo) as u64)) as @u8, 0 as u8)
+                    zi += 1
+                }
+                va += 4096 as u64
+            }
+            if entry >= p_vaddr and entry < p_vaddr + p_memsz and (p_flags & (1 as u32)) != (0 as u32) {
+                entry_ok = true
+            }
+            seg_pa[loaded as i32] = first_pa
+            if va_end > max_end {
+                max_end = va_end
+            }
+            loaded += 1
+        }
+        idx += 1
+    }
+    if loaded == (0 as u64) {
+        serial_write("[elf] no PT_LOAD segments\r\n")
+        return false
+    }
+    if entry_ok == false {
+        serial_write("[elf] entry not in any loaded segment\r\n")
+        return false
+    }
+    // T42: apply R_X86_64_RELATIVE relocations from PT_DYNAMIC
+    // (ET_DYN only): *target = bias + addend. DT_RELA's VA is
+    // translated back to a file offset through the PT_LOADs.
+    if is_dyn and dyn_sz > (0 as u64) {
+        mut rela_va: u64 = 0 as u64
+        mut rela_sz: u64 = 0 as u64
+        mut rela_ent: u64 = 24 as u64
+        mut doff: u64 = 0 as u64
+        loop doff < dyn_sz {
+            let dtag: u64 = elf_rd64(buf + dyn_off + doff)
+            let dval: u64 = elf_rd64(buf + dyn_off + doff + (8 as u64))
+            if dtag == (7 as u64) {
+                rela_va = dval
+            } else if dtag == (8 as u64) {
+                rela_sz = dval
+            } else if dtag == (9 as u64) {
+                rela_ent = dval
+            }
+            doff += 16 as u64
+        }
+        if rela_ent < (24 as u64) {
+            serial_write("[elf] bad DT_RELAENT\r\n")
+            return false
+        }
+        if rela_sz > (0 as u64) {
+            mut rela_off: u64 = 0 as u64
+            mut rela_found: bool = false
+            mut ri2: u64 = 0 as u64
+            loop ri2 < phnum {
+                let roff: u64 = phoff + ri2 * phentsize
+                if elf_rd32(buf + roff) == (1 as u32) {
+                    let rpo: u64 = elf_rd64(buf + roff + (8 as u64))
+                    let rpv: u64 = elf_rd64(buf + roff + (16 as u64))
+                    let rpf: u64 = elf_rd64(buf + roff + (32 as u64))
+                    if rela_va >= rpv and rela_va - rpv < rpf and rela_sz <= rpf - (rela_va - rpv) {
+                        rela_off = rpo + (rela_va - rpv)
+                        rela_found = true
+                    }
+                }
+                ri2 += 1
+            }
+            if rela_found == false {
+                serial_write("[elf] DT_RELA outside segment file ranges\r\n")
+                return false
+            }
+            let nrel: u64 = rela_sz / rela_ent
+            mut re: u64 = 0 as u64
+            loop re < nrel {
+                let rbase: u64 = buf + rela_off + re * rela_ent
+                let r_offset: u64 = elf_rd64(rbase)
+                let r_info: u64 = elf_rd64(rbase + (8 as u64))
+                let r_addend: u64 = elf_rd64(rbase + (16 as u64))
+                let r_type: u64 = r_info & (4294967295 as u64)
+                if r_type == (8 as u64) {
+                    let target: u64 = bias + r_offset
+                    // Physical lookup via the freshly built tables
+                    // (segment pages need not be contiguous, T54).
+                    mut tphys: u64 = 0 as u64
+                    let root_r: u64 = vmm_current_cr3()
+                    let re4: u64 = vmm_tab_read(root_r, (target >> (39 as u64)) & (511 as u64))
+                    if (re4 & (1 as u64)) != (0 as u64) {
+                        let rpdpt: u64 = re4 & (0x000FFFFFFFFFFFF000 as u64)
+                        let re2: u64 = vmm_tab_read(rpdpt, (target >> (30 as u64)) & (511 as u64))
+                        if (re2 & (1 as u64)) != (0 as u64) and (re2 & (128 as u64)) == (0 as u64) {
+                            let rpd: u64 = re2 & (0x000FFFFFFFFFFFF000 as u64)
+                            let re3: u64 = vmm_tab_read(rpd, (target >> (21 as u64)) & (511 as u64))
+                            if (re3 & (1 as u64)) != (0 as u64) and (re3 & (128 as u64)) == (0 as u64) {
+                                let rpt: u64 = re3 & (0x000FFFFFFFFFFFF000 as u64)
+                                let rpte: u64 = vmm_tab_read(rpt, (target >> (12 as u64)) & (511 as u64))
+                                if (rpte & (1 as u64)) != (0 as u64) {
+                                    tphys = (rpte & (0x000FFFFFFFFFFFF000 as u64)) + (target & (4095 as u64))
+                                }
+                            }
+                        }
+                    }
+                    if tphys == (0 as u64) {
+                        serial_write("[elf] reloc target unmapped\r\n")
+                        return false
+                    }
+                    volatile_write(tphys as @u64, bias + r_addend)
+                } else if r_type != (0 as u64) {
+                    serial_write("[elf] unsupported relocation type\r\n")
+                    return false
+                }
+                re += 1
+            }
+        }
+    }
+    if is_dyn {
+        entry = entry + bias
+    }
+    // Randomized multi-page stack (T27 window moved in T28, T28
+    // size): 8 pages in [0x40000000, 0x80000000) — OUTSIDE the
+    // identity-mapped first 1 GiB, so the page below stack_va is a
+    // truly unmapped guard (overflow faults the thread only, via
+    // the fault-kill path — never the kernel). (The T27 window
+    // [0x30000000, 0x40000000) sat inside the identity range,
+    // where the "guard" was silently identity-mapped RAM.)
+    // T38: retry randomized placement until the stack range is
+    // clear of every loaded segment (no silent PTE overwrite).
+    mut stack_va: u64 = 0 as u64
+    mut stack_clear: bool = false
+    mut attempts: u64 = 0 as u64
+    loop attempts < (64 as u64) and stack_clear == false {
+        let cand: u64 = (0x40000000 as u64) + ((1 as u64) + (elf_entropy() % (8192 as u64))) * (4096 as u64)
+        mut ci2: u64 = 0 as u64
+        mut hit: bool = false
+        loop ci2 < loaded {
+            if cand < seg_hi[ci2 as i32] and seg_lo[ci2 as i32] < cand + (36864 as u64) {
+                hit = true
+            }
+            ci2 += 1
+        }
+        if hit == false {
+            stack_va = cand
+            stack_clear = true
+        }
+        attempts += 1
+    }
+    if stack_clear == false {
+        serial_write("[elf] no collision-free stack placement\r\n")
+        return false
+    }
+    mut stack_pas: [8]u64
+    mut sp_off: u64 = 0 as u64
+    loop sp_off < (32768 as u64) {
+        let stack_pa: u64 = pmm_alloc_page()
+        if stack_pa == (0 as u64) {
+            serial_write("[elf] out of memory for stack\r\n")
+            return false
+        }
+        if vmm_map(stack_va + sp_off, stack_pa, ((1 as u64) << (63 as u64)) | (7 as u64)) == false {
+            serial_write("[elf] stack map failed\r\n")
+            return false
+        }
+        stack_pas[(sp_off / (4096 as u64)) as i32] = stack_pa
+        sp_off += (4096 as u64)
+    }
+    // Explicit guard page below the stack (T28): clear its leaf
+    // (splitting the identity PS entry if the stack bottom shares
+    // a 2 MiB block with the guard) so overflow faults here.
+    vmm_guard_page(stack_va - (4096 as u64))
+    // Build the Linux-style initial stack (T38): strings packed
+    // below the top (no fixed offsets; any length up to the scan
+    // cap), then 16 random bytes, then the vector
+    // [argc, argv..., NULL, envp..., NULL, auxv..., AT_NULL]
+    // with rsp 16-byte aligned. Writes go via physical page
+    // addresses (identity supervisor pages); stored values are
+    // user VAs.
+    let top: u64 = stack_va + (32768 as u64)
+    mut argc: u64 = 1 as u64
+    let arg1_len: u64 = elf_stack_str_len(arg1)
+    if arg1_len > (0 as u64) {
+        argc = 2 as u64
+    }
+    let env0_len: u64 = elf_stack_str_len(env0)
+    mut envc: u64 = 0 as u64
+    if env0_len > (0 as u64) {
+        envc = 1 as u64
+    }
+    let arg0_len_all: u64 = elf_stack_str_len(arg0)
+    // Strings + random + vector must fit in the top stack page
+    // (physical writes there are sequential within one page).
+    if arg0_len_all + arg1_len + env0_len + (300 as u64) > (4096 as u64) {
+        serial_write("[elf] initial-stack strings too long\r\n")
+        return false
+    }
+    mut cur: u64 = top
+    mut env_va: u64 = 0 as u64
+    mut arg1_va: u64 = 0 as u64
+    if envc == (1 as u64) {
+        cur -= env0_len + (1 as u64)
+        env_va = cur
+        elf_copy_str_n(stack_pas[((env_va - stack_va) / (4096 as u64)) as i32] + ((env_va - stack_va) % (4096 as u64)), env0, env0_len)
+    }
+    if argc == (2 as u64) {
+        cur -= arg1_len + (1 as u64)
+        arg1_va = cur
+        elf_copy_str_n(stack_pas[((arg1_va - stack_va) / (4096 as u64)) as i32] + ((arg1_va - stack_va) % (4096 as u64)), arg1, arg1_len)
+    }
+    let arg0_len: u64 = elf_stack_str_len(arg0)
+    cur -= arg0_len + (1 as u64)
+    let arg0_va: u64 = cur
+    elf_copy_str_n(stack_pas[((arg0_va - stack_va) / (4096 as u64)) as i32] + ((arg0_va - stack_va) % (4096 as u64)), arg0, arg0_len)
+    cur -= (16 as u64)
+    let random_va: u64 = cur
+    mut ri: u64 = 0 as u64
+    loop ri < (16 as u64) {
+        let rb: u8 = (elf_entropy() >> ((ri % (8 as u64)) * (8 as u64))) as u8
+        volatile_write((stack_pas[((random_va - stack_va) / (4096 as u64)) as i32] + ((random_va - stack_va) % (4096 as u64)) + ri) as @u8, rb)
+        ri += 1
+    }
+    let nwords: u64 = (1 as u64) + (argc + (1 as u64)) + (envc + (1 as u64)) + (24 as u64)
+    let sp: u64 = (cur - nwords * (8 as u64)) & ~(15 as u64)
+    let sp_phys: u64 = stack_pas[((sp - stack_va) / (4096 as u64)) as i32] + ((sp - stack_va) % (4096 as u64))
+    mut wp: u64 = sp_phys
+    volatile_write(wp as @u64, argc)
+    wp += 8 as u64
+    volatile_write(wp as @u64, arg0_va)
+    wp += 8 as u64
+    if argc == (2 as u64) {
+        volatile_write(wp as @u64, arg1_va)
+        wp += 8 as u64
+    }
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    if envc == (1 as u64) {
+        volatile_write(wp as @u64, env_va)
+        wp += 8 as u64
+    }
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 6 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 4096 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 9 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, entry)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 3 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, phdr_va)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 4 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, phentsize)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 5 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, phnum)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 25 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, random_va)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 11 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 12 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 13 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 14 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 23 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    volatile_write(wp as @u64, 0 as u64)
+    wp += 8 as u64
+    g_elf_entry = entry
+    g_elf_stack_top = sp
+    g_elf_stack_base = stack_va
+    klog_hex64("[elf] stack va=", stack_va)
+    klog_dec("[elf] segments loaded=", loaded)
+    serial_write("[elf] loaded ok\r\n")
+    return true
+}
+
+act elf_load_argv_inner(lba: u32, total_size: u64, arg0: string, arg1: string, env0: string) -> bool {
+    if total_size == (0 as u64) or total_size > (16777216 as u64) {
+        serial_write("[elf] bad size\r\n")
+        return false
+    }
+    let pages: u64 = (total_size + (4095 as u64)) / (4096 as u64)
+    let buf: u64 = pmm_alloc_contig(pages)
+    if buf == (0 as u64) {
+        serial_write("[elf] contiguous buffer alloc failed\r\n")
+        return false
+    }
+    g_elf_buf = buf
+    g_elf_buf_pages = pages
+    if ata_read_bytes(lba, buf, total_size as u32) == false {
+        serial_write("[elf] disk read failed\r\n")
+        return false
+    }
+    return elf_load_core(buf, total_size, arg0, arg1, env0)
+}
+
+// Load by VFS filename (T36): reads the whole file through the VFS
+// into a contiguous buffer, then the shared core mapper. The
+// buffer is freed here on every path (the argv/LBA wrapper above
+// frees its own via g_elf_buf).
+view act elf_load_by_name(name: string, arg0: string, arg1: string) -> bool {
+    return elf_load_by_name_env(name, arg0, arg1, "")
+}
+
+view act elf_load_by_name_env(name: string, arg0: string, arg1: string, env0: string) -> bool {
+    let fd: i64 = vfs_open(name)
+    if fd < (0 as i64) {
+        serial_write("[elf] open by name failed\r\n")
+        return false
+    }
+    let sz_signed: i64 = vfs_entry_size(name)
+    if sz_signed <= (0 as i64) or sz_signed > (16777216 as i64) {
+        vfs_close(fd)
+        return false
+    }
+    let total_size: u64 = sz_signed as u64
+    let pages: u64 = (total_size + (4095 as u64)) / (4096 as u64)
+    let buf: u64 = pmm_alloc_contig(pages)
+    if buf == (0 as u64) {
+        vfs_close(fd)
+        serial_write("[elf] contiguous buffer alloc failed\r\n")
+        return false
+    }
+    mut got: u64 = 0 as u64
+    mut rd_ok: bool = true
+    loop got < total_size and rd_ok {
+        let want: u32 = (total_size - got) as u32
+        let n: u32 = vfs_read(fd, buf + got, want)
+        if n == (0 as u32) {
+            rd_ok = false
+        }
+        got += n as u64
+    }
+    vfs_close(fd)
+    if rd_ok == false {
+        serial_write("[elf] by-name read failed\r\n")
+        mut fp0: u64 = 0 as u64
+        loop fp0 < pages {
+            pmm_free_page(buf + fp0 * (4096 as u64))
+            fp0 += 1
+        }
+        return false
+    }
+    let okc: bool = elf_load_core(buf, total_size, arg0, arg1, env0)
+    mut fp: u64 = 0 as u64
+    loop fp < pages {
+        pmm_free_page(buf + fp * (4096 as u64))
+        fp += 1
+    }
+    return okc
+}
+
+// Wrapper (T28): the loader's contiguous file buffer is freed on
+// every exit path (previously leaked 1-3 pages per load).
+view act elf_load_argv(lba: u32, total_size: u64, arg0: string, arg1: string) -> bool {
+    return elf_load_argv_env(lba, total_size, arg0, arg1, "")
+}
+
+// By-buffer variant of elf_load_by_name_env (T54): the spawn
+// syscall passes a user pointer/length pair (copied to a kernel
+// buffer by the dispatcher). Mirrors the string version.
+view act elf_load_by_name_buf(name_ptr: @u8, name_len: u64, arg0: string, arg1: string) -> bool {
+    let fd: i64 = vfs_open_buf(name_ptr, name_len)
+    if fd < (0 as i64) {
+        serial_write("[elf] open by name(buf) failed\r\n")
+        return false
+    }
+    let sz_signed: i64 = vfs_entry_size_buf(name_ptr, name_len)
+    if sz_signed <= (0 as i64) or sz_signed > (16777216 as i64) {
+        vfs_close(fd)
+        return false
+    }
+    let total_size: u64 = sz_signed as u64
+    let pages: u64 = (total_size + (4095 as u64)) / (4096 as u64)
+    let buf: u64 = pmm_alloc_contig(pages)
+    if buf == (0 as u64) {
+        vfs_close(fd)
+        serial_write("[elf] contiguous buffer alloc failed\r\n")
+        return false
+    }
+    mut got: u64 = 0 as u64
+    mut rd_ok: bool = true
+    loop got < total_size and rd_ok {
+        let want: u32 = (total_size - got) as u32
+        let n: u32 = vfs_read(fd, buf + got, want)
+        if n == (0 as u32) {
+            rd_ok = false
+        }
+        got += n as u64
+    }
+    vfs_close(fd)
+    if rd_ok == false {
+        serial_write("[elf] by-name(buf) read failed\r\n")
+        mut fp0: u64 = 0 as u64
+        loop fp0 < pages {
+            pmm_free_page(buf + fp0 * (4096 as u64))
+            fp0 += 1
+        }
+        return false
+    }
+    let okc: bool = elf_load_core(buf, total_size, arg0, arg1, "")
+    mut fp: u64 = 0 as u64
+    loop fp < pages {
+        pmm_free_page(buf + fp * (4096 as u64))
+        fp += 1
+    }
+    return okc
+}
+
+// Raw-buffer load entry (T58 fuzz/negative tests): runs the
+// shared core mapper on a resident buffer without argv.
+view act elf_try_load_buf(buf: u64, total_size: u64) -> bool {
+    return elf_load_core(buf, total_size, "", "", "")
+}
+
+// --- Launcher/init (T53, gap 15.1) -------------------------------------------
+// exec-by-name: allocate a free thread slot, load the named VFS
+// program into a fresh address space with argv, and launch it as
+// a ring-3 thread. Requires sched_init + syscall_setup by the
+// caller. launcher_wait_status collects the exit status via the
+// waitpid core (syscall.vl) and reaps the slot.
+
+act launcher_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+// Inherit the spawner's stdio redirections into a not-yet-
+// runnable child slot (T54-pipes): must run BEFORE
+// sched_setup_thread_ex publishes the thread, or a tick can
+// dispatch the child with a zeroed redir row (lost pipes).
+act launcher_inherit_redir(child: u64) -> void {
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) or child >= (8 as u64) {
+        return
+    }
+    mut rj: u64 = 0 as u64
+    loop rj < (3 as u64) {
+        let sv: u64 = volatile_read((fd_redir_base() + cur * (24 as u64) + rj * (8 as u64)) as @u64)
+        volatile_write((fd_redir_base() + child * (24 as u64) + rj * (8 as u64)) as @u64, sv)
+        if sv >= (200 as u64) and sv <= (207 as u64) {
+            let pslot: u64 = (sv - (200 as u64)) / (2 as u64)
+            if ((sv - (200 as u64)) % (2 as u64)) == (1 as u64) {
+                pipe_set(pslot, 24 as u64, pipe_field(pslot, 24 as u64) + (1 as u64))
+            } else {
+                pipe_set(pslot, 16 as u64, pipe_field(pslot, 16 as u64) + (1 as u64))
+            }
+        }
+        rj += 1
+    }
+}
+
+view act launcher_exec(name: string, arg0: string, arg1: string, cpu: u64) -> i64 {
+    if sched_is_enabled() == false {
+        return -1 as i64
+    }
+    sched_reap_done()
+    mut slot: i64 = -1 as i64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) and slot < (0 as i64) {
+        if sched_thread_state(idx) == (0 as u64) {
+            slot = idx as i64
+        }
+        idx += 1
+    }
+    if slot < (0 as i64) {
+        serial_write("[launch] no free thread slot\r\n")
+        return -1 as i64
+    }
+    let s: u64 = slot as u64
+    let aspace: u64 = sched_new_address_space(s)
+    if aspace == (0 as u64) {
+        return -1 as i64
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    launcher_set_cr3(aspace)
+    let okld: bool = elf_load_by_name(name, arg0, arg1)
+    let entry: u64 = elf_entry()
+    let utop: u64 = elf_stack_top()
+    launcher_set_cr3(main_cr3)
+    if okld == false {
+        vmm_destroy_as(aspace)
+        volatile_write(sched_slot(s) + 5, 0 as u64)
+        serial_write("[launch] load failed, program not started\r\n")
+        return -1 as i64
+    }
+    let kstack: u64 = sched_stacks_base() + s * (16384 as u64)
+    launcher_inherit_redir(s)
+    sched_setup_thread_ex(s, entry, kstack, cpu, 0x23 as u64, 0x1B as u64, utop)
+    klog_dec("[launch] started thread=", s)
+    return slot
+}
+
+// Buffer-name variant used by the spawn syscall (T54): same
+// slot allocation and AS teardown on failure as launcher_exec.
+view act launcher_exec_buf(name_ptr: @u8, name_len: u64, cpu: u64) -> i64 {
+    if sched_is_enabled() == false {
+        return -1 as i64
+    }
+    sched_reap_done()
+    mut slot: i64 = -1 as i64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) and slot < (0 as i64) {
+        if sched_thread_state(idx) == (0 as u64) {
+            slot = idx as i64
+        }
+        idx += 1
+    }
+    if slot < (0 as i64) {
+        return -24 as i64
+    }
+    let s: u64 = slot as u64
+    let aspace: u64 = sched_new_address_space(s)
+    if aspace == (0 as u64) {
+        return -12 as i64
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    launcher_set_cr3(aspace)
+    let okld: bool = elf_load_by_name_buf(name_ptr, name_len, "", "")
+    let entry: u64 = elf_entry()
+    let utop: u64 = elf_stack_top()
+    launcher_set_cr3(main_cr3)
+    if okld == false {
+        vmm_destroy_as(aspace)
+        volatile_write(sched_slot(s) + 5, 0 as u64)
+        return -2 as i64
+    }
+    let kstack: u64 = sched_stacks_base() + s * (16384 as u64)
+    launcher_inherit_redir(s)
+    sched_setup_thread_ex(s, entry, kstack, cpu, 0x23 as u64, 0x1B as u64, utop)
+    return slot
+}
+
+// Module-buffer launcher (T54-shell): find the first boot
+// module holding an ELF image and exec it (ISO-only boots
+// without an ATA disk). Returns slot or -1.
+view act launcher_exec_module(cpu: u64) -> i64 {
+    if sched_is_enabled() == false {
+        return -1 as i64
+    }
+    mut maddr: u64 = 0 as u64
+    mut msize: u64 = 0 as u64
+    mut mi: u64 = 0 as u64
+    loop mi < boot_module_count() and maddr == (0 as u64) {
+        let a: u64 = boot_module_addr(mi)
+        if a != (0 as u64) and volatile_read(a as @u32) == (0x464C457F as u32) {
+            maddr = a
+            msize = boot_module_size(mi)
+        }
+        mi += 1
+    }
+    if maddr == (0 as u64) {
+        return -1 as i64
+    }
+    sched_reap_done()
+    mut slot: i64 = -1 as i64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) and slot < (0 as i64) {
+        if sched_thread_state(idx) == (0 as u64) {
+            slot = idx as i64
+        }
+        idx += 1
+    }
+    if slot < (0 as i64) {
+        return -1 as i64
+    }
+    let s: u64 = slot as u64
+    let aspace: u64 = sched_new_address_space(s)
+    if aspace == (0 as u64) {
+        return -1 as i64
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    launcher_set_cr3(aspace)
+    let okld: bool = elf_load_core(maddr, msize, "shell", "", "")
+    let entry: u64 = elf_entry()
+    let utop: u64 = elf_stack_top()
+    launcher_set_cr3(main_cr3)
+    if okld == false {
+        vmm_destroy_as(aspace)
+        volatile_write(sched_slot(s) + 5, 0 as u64)
+        return -1 as i64
+    }
+    let kstack: u64 = sched_stacks_base() + s * (16384 as u64)
+    launcher_inherit_redir(s)
+    sched_setup_thread_ex(s, entry, kstack, cpu, 0x23 as u64, 0x1B as u64, utop)
+    klog_dec("[launch] module started thread=", s)
+    return slot
+}
+
+view act launcher_wait_status(idx: i64) -> u64 {
+    mut stbuf: [1]u64
+    let spp: @u64 = @stbuf[0]
+    let spv: u64 = spp as u64
+    let r: i64 = sys_waitpid(idx, spv, 0 as u64, false)
+    if r < (0 as i64) {
+        return (0 as u64) - (1 as u64)
+    }
+    return stbuf[0]
+}
+
+view act launcher_exec_wait(name: string, arg0: string, arg1: string, cpu: u64) -> i64 {
+    let slot: i64 = launcher_exec(name, arg0, arg1, cpu)
+    if slot < (0 as i64) {
+        return -1 as i64
+    }
+    let st: u64 = launcher_wait_status(slot)
+    if st == ((0 as u64) - (1 as u64)) {
+        return -1 as i64
+    }
+    return st as i64
+}
+
+view act elf_load_argv_env(lba: u32, total_size: u64, arg0: string, arg1: string, env0: string) -> bool {
+    let ok: bool = elf_load_argv_inner(lba, total_size, arg0, arg1, env0)
+    if g_elf_buf != (0 as u64) {
+        mut fp: u64 = 0 as u64
+        loop fp < g_elf_buf_pages {
+            pmm_free_page(g_elf_buf + fp * (4096 as u64))
+            fp += 1
+        }
+        g_elf_buf = 0 as u64
+        g_elf_buf_pages = 0 as u64
+    }
+    return ok
+}

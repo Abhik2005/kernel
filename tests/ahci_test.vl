@@ -1,0 +1,134 @@
+// ahci_test.vl — AHCI polling driver test (ROADMAP T54-plan Phase 2).
+//
+// Image pattern (build/blk.img via run_all ensure_blk): sector s
+// filled with byte ((s * 7 + 3) & 0xFF), 8192 sectors. Verifies
+// init (link, IDENTIFY capacity), pattern reads at sectors
+// 0/1/8191, and a write+readback round-trip on sector 9. The
+// device is attached via QEMU's AHCI controller in run_all.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/ahci.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act sector_byte(s: u64) -> u8 {
+    return (((s * (7 as u64)) + (3 as u64)) & (255 as u64)) as u8
+}
+
+act check_sector(buf: u64, sector: u64) -> bool {
+    let want: u8 = sector_byte(sector)
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        if volatile_read((buf + i) as @u8) != want {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo AHCI test (T54) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    pci_enum()
+    mut ok: bool = ahci_init()
+    let buf: u64 = heap_alloc(512 as u64)
+    if buf == (0 as u64) {
+        ok = false
+    }
+    if ahci_sectors() != (8192 as u64) {
+        ok = false
+    }
+    mut rd_ok: bool = buf != (0 as u64)
+    if ahci_read(0 as u32, buf, 512 as u32) == false or check_sector(buf, 0 as u64) == false {
+        rd_ok = false
+    }
+    if ahci_read(1 as u32, buf, 512 as u32) == false or check_sector(buf, 1 as u64) == false {
+        rd_ok = false
+    }
+    if ahci_read(8191 as u32, buf, 512 as u32) == false or check_sector(buf, 8191 as u64) == false {
+        rd_ok = false
+    }
+    klog_dec("[ahci] reads ok=", bool2u64(rd_ok))
+    if rd_ok == false {
+        ok = false
+    }
+    mut wr_ok: bool = buf != (0 as u64)
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((buf + i) as @u8, (((i * (5 as u64)) + (9 as u64)) & (255 as u64)) as u8)
+        i += 1
+    }
+    if ahci_write(9 as u32, buf, 512 as u32) == false {
+        wr_ok = false
+    }
+    mut j: u64 = 0 as u64
+    loop j < (512 as u64) {
+        volatile_write((buf + j) as @u8, 0 as u8)
+        j += 1
+    }
+    if ahci_read(9 as u32, buf, 512 as u32) == false {
+        wr_ok = false
+    }
+    mut k2: u64 = 0 as u64
+    loop k2 < (512 as u64) {
+        if volatile_read((buf + k2) as @u8) != ((((k2 * (5 as u64)) + (9 as u64)) & (255 as u64)) as u8) {
+            wr_ok = false
+        }
+        k2 += 1
+    }
+    // Multi-sector chunk crossing the bounce buffer (8 sectors).
+    mut wr2_ok: bool = true
+    let big: u64 = heap_alloc(8192 as u64)
+    if big == (0 as u64) {
+        wr2_ok = false
+    } else {
+        mut m: u64 = 0 as u64
+        loop m < (8192 as u64) {
+            volatile_write((big + m) as @u8, (((m * (3 as u64)) + (2 as u64)) & (255 as u64)) as u8)
+            m += 1
+        }
+        if ahci_write(100 as u32, big, 8192 as u32) == false {
+            wr2_ok = false
+        }
+        mut n2: u64 = 0 as u64
+        loop n2 < (8192 as u64) {
+            volatile_write((big + n2) as @u8, 0 as u8)
+            n2 += 1
+        }
+        if ahci_read(100 as u32, big, 8192 as u32) == false {
+            wr2_ok = false
+        }
+        mut q: u64 = 0 as u64
+        loop q < (8192 as u64) {
+            if volatile_read((big + q) as @u8) != ((((q * (3 as u64)) + (2 as u64)) & (255 as u64)) as u8) {
+                wr2_ok = false
+            }
+            q += 1
+        }
+        heap_free(big)
+    }
+    klog_dec("[ahci] write roundtrip ok=", bool2u64(wr_ok))
+    klog_dec("[ahci] multi-sector ok=", bool2u64(wr2_ok))
+    if wr_ok == false or wr2_ok == false {
+        ok = false
+    }
+    klog_dec("[ahci] test ok=", bool2u64(ok))
+    serial_write("[ahci] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

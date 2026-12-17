@@ -1,0 +1,61 @@
+// user_net.vl — socket/loopback user program (ROADMAP T48).
+//
+// UDP self-send on 127.0.0.1:7777 (bind -> sendto -> recvfrom
+// with source sockaddr check), then a raw ICMP echo request to
+// loopback and its reply via a SOCK_RAW socket. Exits 120
+// (121..128 per failing check).
+use "userlib.vl"
+
+act _start() -> void {
+    mut sa: [16]u8
+    mut src: [16]u8
+    mut buf: [64]u8
+    mut slen: [1]u64
+    // UDP loopback round-trip.
+    let fd: u64 = sys_socket(2 as u64, 2 as u64, 17 as u64)
+    check(fd != ((0 as u64) - (1 as u64)), 121 as u64)
+    sa_init(@sa[0], 2130706433 as u64, 7777 as u64)
+    check(sys_bind(fd, @sa[0], 16 as u64) == (0 as u64), 122 as u64)
+    buf[0] = 112 as u8
+    buf[1] = 105 as u8
+    buf[2] = 110 as u8
+    buf[3] = 103 as u8
+    buf[4] = 52 as u8
+    buf[5] = 50 as u8
+    let sn: u64 = sys_sendto(fd, @buf[0], 6 as u64, 0 as u64, @sa[0], 16 as u64)
+    check(sn == (6 as u64), 123 as u64)
+    let rn: u64 = sys_recvfrom(fd, @buf[0], 64 as u64, 0 as u64, @src[0], @slen[0])
+    check(rn == (6 as u64), 124 as u64)
+    check(buf[0] == (112 as u8) and buf[1] == (105 as u8) and buf[2] == (110 as u8) and buf[3] == (103 as u8) and buf[4] == (52 as u8) and buf[5] == (50 as u8), 124 as u64)
+    let sport: u64 = (((src[2] as u64) << (8 as u64)) | (src[3] as u64))
+    check(sport == (7777 as u64), 124 as u64)
+    check(src[4] == (127 as u8) and src[7] == (1 as u8), 124 as u64)
+    check(sys_close(fd as i64) == (0 as u64), 125 as u64)
+    user_puts("user_net udp ok\n")
+    // ICMP echo over a raw socket to loopback.
+    let fd2: u64 = sys_socket(2 as u64, 3 as u64, 1 as u64)
+    check(fd2 != ((0 as u64) - (1 as u64)), 126 as u64)
+    buf[0] = 8 as u8
+    buf[1] = 0 as u8
+    buf[2] = 0 as u8
+    buf[3] = 0 as u8
+    buf[4] = 0x12 as u8
+    buf[5] = 0x34 as u8
+    buf[6] = 0 as u8
+    buf[7] = 7 as u8
+    buf[8] = 101 as u8
+    buf[9] = 99 as u8
+    buf[10] = 104 as u8
+    buf[11] = 111 as u8
+    buf[12] = 52 as u8
+    buf[13] = 52 as u8
+    sa_init(@sa[0], 2130706433 as u64, 0 as u64)
+    let sn2: u64 = sys_sendto(fd2, @buf[0], 14 as u64, 0 as u64, @sa[0], 16 as u64)
+    check(sn2 == (14 as u64), 127 as u64)
+    let rn2: u64 = sys_recvfrom(fd2, @buf[0], 64 as u64, 0 as u64, @src[0], @slen[0])
+    check(rn2 == (14 as u64), 128 as u64)
+    check(buf[0] == (0 as u8) and buf[4] == (0x12 as u8) and buf[5] == (0x34 as u8) and buf[7] == (7 as u8), 128 as u64)
+    check(buf[8] == (101 as u8) and buf[12] == (52 as u8) and buf[13] == (52 as u8), 128 as u64)
+    user_puts("user_net icmp ok\n")
+    sys_exit(120 as u64)
+}

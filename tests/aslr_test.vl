@@ -1,0 +1,114 @@
+// aslr_test.vl — user stack ASLR test (ROADMAP T27, gap 5.5).
+//
+// Loads the same two disk programs as multi_test (user_velo LBA8
+// exit 12, user_b LBA64 exit 21) into separate address spaces.
+// elfload now places each user stack at a randomized page in
+// [0x30000000, 0x40000000): the two captured stack tops must lie
+// in that window, differ from each other, and both programs must
+// still run to their expected exit codes on the random stacks.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kstack_for(idx: u64) -> u64 {
+    if idx == (1 as u64) {
+        return sched_stack1()
+    }
+    return sched_stack2()
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act load_prog(idx: u64, lba: u32, size_word: u32) -> bool {
+    let size: u64 = elf_size_at(size_word)
+    let cr3: u64 = sched_new_address_space(idx)
+    if cr3 == (0 as u64) {
+        return false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_at(lba, size)
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(idx, elf_entry(), kstack_for(idx), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    return loaded
+}
+
+act stack_in_window(sp: u64) -> bool {
+    if sp < (0x40000000 as u64) or sp >= (0x80000000 as u64) {
+        return false
+    }
+    return (sp & (15 as u64)) == (0 as u64)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ASLR test (T27) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let ok1: bool = load_prog(1 as u64, 384 as u32, 0 as u32)
+    let sp1: u64 = elf_stack_top()
+    let ok2: bool = load_prog(2 as u64, 64 as u32, 2 as u32)
+    let sp2: u64 = elf_stack_top()
+    if ok1 == false or ok2 == false {
+        ok = false
+    }
+    klog_hex64("[aslr] stack1 sp=", sp1)
+    klog_hex64("[aslr] stack2 sp=", sp2)
+    if stack_in_window(sp1) == false or stack_in_window(sp2) == false {
+        ok = false
+    }
+    if sp1 == sp2 {
+        ok = false
+    }
+    klog_dec("[aslr] stacks differ ok=", bool2u64(ok))
+    sched_init(3 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    mut polls: u64 = 0 as u64
+    loop polls < (4000 as u64) and (sched_thread_state(1 as u64) != (3 as u64) or sched_thread_state(2 as u64) != (3 as u64)) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    if sched_exit_code(1 as u64) != (12 as u64) or sched_exit_code(2 as u64) != (21 as u64) {
+        ok = false
+    }
+    klog_dec("[aslr] test ok=", bool2u64(ok))
+    serial_write("[aslr] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

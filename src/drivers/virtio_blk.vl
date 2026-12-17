@@ -1,0 +1,286 @@
+// virtio_blk.vl — virtio-blk-pci (modern, 1.0) block driver (ROADMAP T47).
+//
+// Polling single-queue (queue 0) driver over the modern common
+// configuration structure (BAR4 on QEMU), discovered by walking
+// the PCI vendor-capability chain (cfg types 1=COMMON, 2=NOTIFY,
+// 4=DEVICE_CFG). Common-cfg layout (virtio 1.0 §4.1.4.3, offsets
+// verified empirically against QEMU 11 — the device fields come
+// FIRST, queue fields start at 0x16):
+//   0x00 u32 device_feature_select   0x04 u32 device_feature
+//   0x08 u32 driver_feature_select   0x0C u32 driver_feature
+//   0x10 u16 config_msix_vector      0x12 u16 num_queues
+//   0x14 u8  device_status           0x16 u16 queue_select
+//   0x18 u16 queue_size              0x1A u16 queue_msix_vector
+//   0x1C u16 queue_enable            0x1E u16 queue_notify_off
+//   0x20 u64 queue_desc              0x28 u64 queue_avail
+//   0x30 u64 queue_used
+// Requests: 3-descriptor chains (outhdr / data / status) through
+// one queue; completion polled via the used idx (MSI-X unused).
+// virtio_blk_config: capacity u64 @0 (sectors), blk_size u32 @20.
+use "serial.vl"
+use "pci.vl"
+use "../mm/pmm.vl"
+
+mut g_vblk_common: u64 = 0 as u64
+mut g_vblk_notify: u64 = 0 as u64
+mut g_vblk_devcfg: u64 = 0 as u64
+mut g_vblk_mult: u64 = 0 as u64
+mut g_vblk_qsize: u64 = 0 as u64
+mut g_vblk_sectors: u64 = 0 as u64
+mut g_vblk_bs: u64 = 512 as u64
+mut g_vblk_ok: bool = false
+mut g_vblk_desc: u64 = 0 as u64
+mut g_vblk_avail: u64 = 0 as u64
+mut g_vblk_used: u64 = 0 as u64
+mut g_vblk_hdr: u64 = 0 as u64
+mut g_vblk_data: u64 = 0 as u64
+mut g_vblk_statusp: u64 = 0 as u64
+mut g_vblk_avail_idx: u64 = 0 as u64
+mut g_vblk_used_idx: u64 = 0 as u64
+
+view act virtio_blk_present() -> bool {
+    return g_vblk_ok
+}
+
+view act virtio_blk_sectors() -> u64 {
+    return g_vblk_sectors
+}
+
+act vb_w16(off: u64, v: u16) -> void {
+    volatile_write((g_vblk_common + off) as @u16, v)
+}
+
+act vb_r16(off: u64) -> u16 {
+    return volatile_read((g_vblk_common + off) as @u16)
+}
+
+act vb_w32(off: u64, v: u32) -> void {
+    volatile_write((g_vblk_common + off) as @u32, v)
+}
+
+act vb_r32(off: u64) -> u32 {
+    return volatile_read((g_vblk_common + off) as @u32)
+}
+
+act vb_status_or(bit: u8) -> void {
+    let cur: u8 = volatile_read((g_vblk_common + (20 as u64)) as @u8)
+    volatile_write((g_vblk_common + (20 as u64)) as @u8, cur | bit)
+}
+
+act vb_zero_page(pa: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (4096 as u64) {
+        volatile_write((pa + i) as @u8, 0 as u8)
+        i += 1
+    }
+}
+
+act vb_fence() -> void {
+    asm("mfence" ::: "memory")
+}
+
+view act virtio_blk_init() -> bool {
+    if g_vblk_ok {
+        return true
+    }
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    mut f_bus: u32 = 0 as u32
+    mut f_slot: u32 = 0 as u32
+    mut f_fn: u32 = 0 as u32
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            if (id32 & (65535 as u32)) == (0x1AF4 as u32) and ((id32 >> (16 as u32)) == (0x1042 as u32) or (id32 >> (16 as u32)) == (0x1001 as u32)) {
+                f_bus = bus
+                f_slot = slot
+                f_fn = fn
+                found = true
+            }
+        }
+        idx += 1
+    }
+    if found == false {
+        serial_write("[vblk] virtio-blk-pci not found\r\n")
+        return false
+    }
+    let dev_idx: u64 = idx - (1 as u64)
+    // Walk the vendor cap chain for common/notify/device regions.
+    mut coff: u64 = (pci_cfg_read32(f_bus, f_slot, f_fn, (0x34 as u32)) & (255 as u32)) as u64
+    mut guard: u64 = 0 as u64
+    loop coff != (0 as u64) and guard < (16 as u64) {
+        let coff32: u32 = coff as u32
+        let cap0: u32 = pci_cfg_read32(f_bus, f_slot, f_fn, coff32)
+        let cid: u64 = (cap0 & (255 as u32)) as u64
+        if cid == (9 as u64) {
+            let ctype: u64 = ((cap0 >> (24 as u32)) & (255 as u32)) as u64
+            let cbar: u64 = (pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (4 as u32)) & (255 as u32)) as u64
+            let coff2: u64 = pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (8 as u32)) as u64
+            let base: u64 = pci_device_bar(dev_idx, cbar)
+            if base != (0 as u64) {
+                if ctype == (1 as u64) {
+                    g_vblk_common = base + coff2
+                } else if ctype == (2 as u64) {
+                    g_vblk_notify = base + coff2
+                    g_vblk_mult = pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (16 as u32)) as u64
+                } else if ctype == (4 as u64) {
+                    g_vblk_devcfg = base + coff2
+                }
+            }
+        }
+        coff = ((cap0 >> (8 as u32)) & (255 as u32)) as u64
+        guard += 1
+    }
+    if g_vblk_common == (0 as u64) or g_vblk_notify == (0 as u64) or g_vblk_devcfg == (0 as u64) {
+        serial_write("[vblk] virtio caps incomplete\r\n")
+        return false
+    }
+    // Reset (clears SeaBIOS leftovers), then ACK + DRIVER.
+    volatile_write((g_vblk_common + (20 as u64)) as @u8, 0 as u8)
+    mut rguard: u64 = 0 as u64
+    loop rguard < (1000000 as u64) and volatile_read((g_vblk_common + (20 as u64)) as @u8) != (0 as u8) {
+        rguard += 1
+    }
+    vb_status_or(1 as u8)
+    vb_status_or(2 as u8)
+    // Features: accept only VIRTIO_F_VERSION_1 (bit 32).
+    vb_w32(0 as u64, 0 as u32)
+    let feat0: u32 = vb_r32(4 as u64)
+    vb_w32(0 as u64, 1 as u32)
+    let feat1: u32 = vb_r32(4 as u64)
+    klog_hex64("[vblk] devfeat0=", feat0 as u64)
+    klog_hex64("[vblk] devfeat1=", feat1 as u64)
+    vb_w32(8 as u64, 0 as u32)
+    vb_w32(12 as u64, 0 as u32)
+    vb_w32(8 as u64, 1 as u32)
+    vb_w32(12 as u64, (1 as u32))
+    vb_status_or(8 as u8)
+    let st: u8 = volatile_read((g_vblk_common + (20 as u64)) as @u8)
+    if (st & (8 as u8)) == (0 as u8) {
+        serial_write("[vblk] FEATURES_OK rejected\r\n")
+        return false
+    }
+    // Queue 0 setup.
+    vb_w16(22 as u64, 0 as u16)
+    let qsize: u64 = vb_r16(24 as u64) as u64
+    if qsize == (0 as u64) or qsize > (1024 as u64) {
+        serial_write("[vblk] bad queue size\r\n")
+        klog_dec("[vblk] qsize=", qsize)
+        return false
+    }
+    g_vblk_qsize = qsize
+    g_vblk_desc = pmm_alloc_contig(1 as u64)
+    g_vblk_avail = pmm_alloc_contig(1 as u64)
+    g_vblk_used = pmm_alloc_contig(1 as u64)
+    g_vblk_hdr = pmm_alloc_contig(1 as u64)
+    g_vblk_data = pmm_alloc_contig(1 as u64)
+    g_vblk_statusp = pmm_alloc_contig(1 as u64)
+    if g_vblk_desc == (0 as u64) or g_vblk_avail == (0 as u64) or g_vblk_used == (0 as u64) or g_vblk_hdr == (0 as u64) or g_vblk_data == (0 as u64) or g_vblk_statusp == (0 as u64) {
+        serial_write("[vblk] queue allocation failed\r\n")
+        return false
+    }
+    vb_zero_page(g_vblk_desc)
+    vb_zero_page(g_vblk_avail)
+    vb_zero_page(g_vblk_used)
+    vb_zero_page(g_vblk_hdr)
+    vb_zero_page(g_vblk_data)
+    vb_zero_page(g_vblk_statusp)
+    volatile_write((g_vblk_common + (32 as u64)) as @u64, g_vblk_desc)
+    volatile_write((g_vblk_common + (40 as u64)) as @u64, g_vblk_avail)
+    volatile_write((g_vblk_common + (48 as u64)) as @u64, g_vblk_used)
+    vb_w16(28 as u64, 1 as u16)
+    vb_status_or(4 as u8)
+    g_vblk_sectors = volatile_read(g_vblk_devcfg as @u64)
+    let bs: u64 = volatile_read((g_vblk_devcfg + (20 as u64)) as @u32) as u64
+    if bs != (0 as u64) {
+        g_vblk_bs = bs
+    }
+    g_vblk_ok = true
+    klog_dec("[vblk] queue size=", qsize)
+    klog_dec("[vblk] sectors=", g_vblk_sectors)
+    klog_dec("[vblk] notify mult=", g_vblk_mult)
+    serial_write("[vblk] ready\r\n")
+    return true
+}
+
+act vb_desc(i: u64, addr: u64, len: u32, flags: u16, next: u16) -> void {
+    let d: u64 = g_vblk_desc + i * (16 as u64)
+    volatile_write(d as @u64, addr)
+    volatile_write((d + (8 as u64)) as @u32, len)
+    volatile_write((d + (12 as u64)) as @u16, flags)
+    volatile_write((d + (14 as u64)) as @u16, next)
+}
+
+// type 0 = read, 1 = write. buf is a kernel VA holding 512 bytes.
+view act virtio_blk_rw(wr: bool, sector: u64, buf: u64) -> bool {
+    if g_vblk_ok == false {
+        return false
+    }
+    if sector >= g_vblk_sectors {
+        return false
+    }
+    mut req_type: u32 = 0 as u32
+    if wr {
+        req_type = 1 as u32
+    }
+    volatile_write(g_vblk_hdr as @u32, req_type)
+    volatile_write((g_vblk_hdr + (4 as u64)) as @u32, 0 as u32)
+    volatile_write((g_vblk_hdr + (8 as u64)) as @u64, sector)
+    if wr {
+        mut i: u64 = 0 as u64
+        loop i < (512 as u64) {
+            volatile_write((g_vblk_data + i) as @u8, volatile_read((buf + i) as @u8))
+            i += 1
+        }
+    }
+    volatile_write(g_vblk_statusp as @u8, 0xFF as u8)
+    vb_desc(0 as u64, g_vblk_hdr, 16 as u32, 1 as u16, 1 as u16)
+    mut dflags: u16 = (3 as u16)
+    if wr {
+        dflags = (1 as u16)
+    }
+    vb_desc(1 as u64, g_vblk_data, 512 as u32, dflags, 2 as u16)
+    vb_desc(2 as u64, g_vblk_statusp, 1 as u32, 2 as u16, 0 as u16)
+    let slot: u64 = g_vblk_avail_idx % g_vblk_qsize
+    volatile_write((g_vblk_avail + (4 as u64) + slot * (2 as u64)) as @u16, 0 as u16)
+    g_vblk_avail_idx += 1
+    volatile_write((g_vblk_avail + (2 as u64)) as @u16, g_vblk_avail_idx as u16)
+    vb_fence()
+    let noff: u64 = vb_r16(30 as u64) as u64
+    volatile_write((g_vblk_notify + noff * g_vblk_mult) as @u16, 0 as u16)
+    mut guard: u64 = 0 as u64
+    mut seen: u64 = volatile_read((g_vblk_used + (2 as u64)) as @u16) as u64
+    loop guard < (20000000 as u64) and seen != (g_vblk_avail_idx & (65535 as u64)) {
+        seen = volatile_read((g_vblk_used + (2 as u64)) as @u16) as u64
+        guard += 1
+    }
+    g_vblk_used_idx = seen
+    if guard >= (20000000 as u64) {
+        serial_write("[vblk] request timeout\r\n")
+        return false
+    }
+    if volatile_read(g_vblk_statusp as @u8) != (0 as u8) {
+        serial_write("[vblk] device status error\r\n")
+        return false
+    }
+    if wr == false {
+        mut j: u64 = 0 as u64
+        loop j < (512 as u64) {
+            volatile_write((buf + j) as @u8, volatile_read((g_vblk_data + j) as @u8))
+            j += 1
+        }
+    }
+    return true
+}
+
+view act virtio_blk_read(sector: u64, buf: u64) -> bool {
+    return virtio_blk_rw(false, sector, buf)
+}
+
+view act virtio_blk_write(sector: u64, buf: u64) -> bool {
+    return virtio_blk_rw(true, sector, buf)
+}

@@ -1,0 +1,228 @@
+// idle_test.vl — per-CPU idle thread test (ROADMAP T21, gap 4.6).
+//
+// -smp 2. Phase A (BSP): with nothing else runnable, sched_sleep(100)
+//   must truly block: the CPU enters the idle loop (hlt counter
+//   advances) and the wake lands on the tick deadline.
+// Phase B: a created worker preempts idle and runs to completion.
+// Phase C: on the AP (current defaults to the idle sentinel from
+//   sched_init), a CPU1-pinned worker is picked up from idle, runs,
+//   exits, and the AP resumes its idle context afterwards.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act ap_blob_start() -> void
+extern act ap_blob_end() -> void
+extern act ap_stack_top() -> void
+extern act tss1_base() -> u64
+
+mut g_ap_count: u64 = 0 as u64
+mut g_ap_hlts: u64 = 0 as u64
+mut g_ap_worker_done: u64 = 0 as u64
+mut g_bsp_worker_count: u64 = 0 as u64
+
+data IdtrPacked #packed {
+    limit: u16
+    base: u64
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act smp_read_idtr(dst: @IdtrPacked) -> void {
+    asm("sidt (%0)" : : "r"(dst) : "memory")
+}
+
+act smp_read_cr3() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr3, %0" : "=r"(v))
+    return v
+}
+
+act smp_icr_write(lo: u32) -> void {
+    volatile_write(0xFEE00310 as @u32, 0 as u32)
+    volatile_write(0xFEE00300 as @u32, lo)
+}
+
+act smp_delay(n: u64) -> void {
+    mut i: u64 = 0 as u64
+    mut sink: u64 = 0 as u64
+    loop i < n {
+        sink = volatile_read(@g_ap_count)
+        i += 1
+    }
+    loop sink == (0 as u64) and i < (0 as u64) {
+    }
+}
+
+act bsp_worker(a: u64) -> void {
+    g_bsp_worker_count += 1
+}
+
+act ap_worker(a: u64) -> void {
+    g_ap_worker_done += 1
+}
+
+act ap_main() -> void {
+    serial_write("[ap] online lapic_id=")
+    klog_dec("", lapic_id())
+    g_ap_count = 1 as u64
+    if apic_enable() == false {
+        serial_write("[ap] FAIL apic_enable\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    asm("sti")
+    loop {
+        volatile_write(@g_ap_hlts, volatile_read(@g_ap_hlts) + (1 as u64))
+        asm("hlt")
+    }
+}
+
+act wait_state(idx: u64, want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (4000 as u64) and done == false {
+        if sched_thread_state(idx) == want {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo idle thread test (T21) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if ok == false {
+        serial_write("[idle] FAIL apic_enable\r\n")
+    }
+    sched_init(1 as u64)
+    asm("sti")
+    // Phase A: sleep with nothing runnable -> idle loop + deadline.
+    let idle_before: u64 = sched_idle_hlt_count(0 as u64)
+    let t0: u64 = volatile_read(sched_tick_ptr(0 as u64))
+    sched_sleep(100 as u64)
+    let delta: u64 = volatile_read(sched_tick_ptr(0 as u64)) - t0
+    let idle_after: u64 = sched_idle_hlt_count(0 as u64)
+    klog_dec("[idle] sleep delta=", delta)
+    klog_dec("[idle] hlt delta=", idle_after - idle_before)
+    if delta < (100 as u64) or delta >= (400 as u64) {
+        ok = false
+    }
+    if idle_after <= idle_before {
+        ok = false
+    }
+    klog_dec("[idle] phaseA ok=", bool2u64(ok))
+    // Phase B: created worker preempts idle and completes.
+    let fw: act(u64) -> void = bsp_worker
+    let idb: i64 = sched_create(fw as u64, 42 as u64, 0 as u64)
+    if idb != (1 as i64) {
+        ok = false
+    }
+    if idb >= (1 as i64) {
+        if wait_state(idb as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+        if sched_thread_state(idb as u64) != (0 as u64) {
+            ok = false
+        }
+    }
+    if g_bsp_worker_count != (1 as u64) {
+        ok = false
+    }
+    klog_dec("[idle] phaseB ok=", bool2u64(ok))
+    // Phase C: AP bring-up (M13 pattern); AP starts in idle
+    // (sched_init default current == 9999 for unowned CPUs).
+    let bs: act() -> void = ap_blob_start
+    let be: act() -> void = ap_blob_end
+    let src: u64 = bs as u64
+    let blob_len: u64 = (be as u64) - src
+    mut i: u64 = 0 as u64
+    loop i < blob_len {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((0x7000 as u64 + i) as @u8, byte)
+        i += 1
+    }
+    let am: act() -> void = ap_main
+    volatile_write(0x71F8 as @u64, am as u64)
+    volatile_write(0x7200 as @u64, smp_read_cr3())
+    let st: act() -> void = ap_stack_top
+    volatile_write(0x7208 as @u64, st as u64)
+    mut idtr: IdtrPacked = IdtrPacked{ limit: 0 as u16, base: 0 as u64 }
+    smp_read_idtr(@idtr)
+    volatile_write(0x7210 as @u64, idt_copy_base(1 as u64))
+    volatile_write(0x7218 as @u64, idtr.limit as u64)
+    volatile_write(0x7220 as @u64, tss1_base())
+    sched_ap_gdt_slot(0x7000 as u64, 1 as u64)
+    asm("" ::: "memory")
+    sched_tss_set_rsp0(1 as u64, st as u64)
+    smp_icr_write(0xCC500 as u32)
+    smp_delay(2000000 as u64)
+    smp_icr_write(0xC0607 as u32)
+    smp_delay(2000000 as u64)
+    smp_icr_write(0xC0607 as u32)
+    mut polls: u64 = 0 as u64
+    loop polls < (200 as u64) and g_ap_count == (0 as u64) {
+        smp_delay(200000 as u64)
+        // Note: no sti needed for polling; timer keeps BSP ticking.
+        polls += 1
+    }
+    if g_ap_count == (0 as u64) {
+        ok = false
+        serial_write("[idle] FAIL: AP did not come online\r\n")
+    } else {
+        // Pin a worker to CPU1: AP must leave idle to run it, then
+        // resume its idle (ap_main hlt loop) context afterwards.
+        // First wait for AP apic_enable calibration to finish (its
+        // hlt loop only starts after that; hlts visible = done).
+        mut cpoll: u64 = 0 as u64
+        loop cpoll < (4000 as u64) and g_ap_hlts == (0 as u64) {
+            sched_sleep(10 as u64)
+            cpoll += 1
+        }
+        if g_ap_hlts == (0 as u64) {
+            ok = false
+        }
+        let fa: act(u64) -> void = ap_worker
+        let ida: i64 = sched_create(fa as u64, 777 as u64, 1 as u64)
+        if ida < (1 as i64) {
+            ok = false
+        }
+        mut wpoll: u64 = 0 as u64
+        loop wpoll < (4000 as u64) and g_ap_worker_done == (0 as u64) {
+            sched_sleep(10 as u64)
+            wpoll += 1
+        }
+        if g_ap_worker_done != (1 as u64) {
+            ok = false
+        }
+        let h_before: u64 = g_ap_hlts
+        sched_sleep(50 as u64)
+        if g_ap_hlts <= h_before {
+            ok = false
+        }
+        klog_dec("[idle] ap hlts=", g_ap_hlts)
+    }
+    klog_dec("[idle] phaseC ok=", bool2u64(ok))
+    klog_dec("[idle] test ok=", bool2u64(ok))
+    serial_write("[idle] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

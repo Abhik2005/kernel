@@ -1,0 +1,71 @@
+// dev_test.vl — devices test (ROADMAP M5).
+//
+// Separate ELF (own kmain), interrupts left off (all polling):
+//   1. pci_enum() logs every device + captures VGA BAR0,
+//   2. fb_init() sets 1024x768x32 (or MB2 FB) and renders banner text
+//      — verify visually via QEMU monitor screendump,
+//   3. ATA IDENTIFY + READ SECTORS checksum of sectors 0..1 and the
+//      sector-0 word 255 (0xAA55 MBR signature on the test image).
+// Run with a disk attached:
+//   qemu-system-x86_64 -kernel build/dev_test.elf \
+//     -drive file=build/disk.img,format=raw,if=ide,index=0 \
+//     -serial stdio -display none -no-reboot -m 128
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/fb.vl"
+use "../src/drivers/ata.vl"
+use "../src/drivers/apic.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo devices test (M5) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+
+    let ndev: u64 = pci_enum()
+    klog_dec("[dev] pci devices=", ndev)
+    mut bi: u64 = 0 as u64
+    loop bi < ndev {
+        let key: u64 = pci_device_key(bi)
+        let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+        let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+        let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+        let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+        if (id32 & (65535 as u32)) == (0x1234 as u32) and (id32 >> (16 as u32)) == (0x1111 as u32) {
+            klog_dec("[pci] VGA BAR0 size=", pci_bar_size(bi, 0 as u64))
+        }
+        bi += 1
+    }
+
+    let fbok: bool = fb_init(mb_info)
+    if fbok {
+        fb_write("VELO KERNEL M5\r\n")
+        fb_write("FRAMEBUFFER OK\r\n")
+        fb_write("PCI DEVICES LOGGED\r\n")
+        klog_dec("[fb] present=", 1 as u64)
+    } else {
+        klog_dec("[fb] present=", 0 as u64)
+    }
+
+    let ataok: bool = ata_identify()
+    if ataok {
+        serial_write("[ata] IDENTIFY ok\r\n")
+        let sum: u32 = ata_read_checksum(0 as u32, 2 as u32)
+        klog_hex64("[ata] sectors0-1 word sum=", sum as u64)
+        let sig: u16 = ata_read_word(0 as u32, 255 as u32)
+        klog_hex64("[ata] sector0 word255=", sig as u64)
+    } else {
+        serial_write("[ata] no device on primary bus\r\n")
+    }
+
+    serial_write("[dev] done\r\n")
+    loop {
+        asm("hlt")
+    }
+}

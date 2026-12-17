@@ -1,0 +1,770 @@
+// pmm.vl — physical page allocator (ROADMAP M4).
+//
+// Bitmap over the first 256 MiB (8192 bytes in cpu_data.S pmm_bitmap,
+// 1 bit per 4 KiB page, bit set = used). RAM ranges come from the
+// bootloader memory map passed by boot.S (kmain argument): PVH
+// hvm_start_info under QEMU -kernel, Multiboot2 mmap under GRUB; if
+// the map is absent/unusable we fall back to [kernel_end, 128 MiB).
+// The kernel
+// image [0, align_up(__kernel_end)) and the Multiboot2 info block are
+// always re-reserved after usable ranges are cleared — loaders differ
+// on whether the kernel load area appears as "usable" in the map.
+use "../drivers/serial.vl"
+use "../drivers/acpi.vl"
+
+extern act pmm_bitmap_base() -> u64
+extern act kernel_end_addr() -> u64
+extern act boot_modules_base() -> u64
+extern act pmm_runs_base() -> u64
+extern act pmm_run_heads_base() -> u64
+
+mut g_pmm_cap: u64 = 0 as u64
+mut g_mod_count: u64 = 0 as u64
+mut g_pmm_free: u64 = 0 as u64
+mut g_pmm_hint: u64 = 0 as u64
+mut g_run_count: u64 = 0 as u64
+mut g_run_free_head: u64 = 0 as u64
+mut g_runs_overflow: bool = false
+
+// Higher-half base (M16): kernel VMA = phys + HH_BASE. __kernel_end
+// is a VMA; the PMM manages physical addresses, so convert.
+act hh_base() -> u64 {
+    return ((0xFFFFFFFF as u64) << (32 as u64)) | (0x80000000 as u64)
+}
+
+act pmm_rdtsc() -> u64 {
+    mut lo: u32 = 0 as u32
+    mut hi: u32 = 0 as u32
+    asm("rdtsc" : "=a"(lo), "=d"(hi))
+    return ((hi as u64) << (32 as u64)) | (lo as u64)
+}
+
+act align_up_4096(v: u64) -> u64 {
+    return (v + (4095 as u64)) & ~(4095 as u64)
+}
+
+act align_down_4096(v: u64) -> u64 {
+    return v & ~(4095 as u64)
+}
+
+act rd32(addr: u64) -> u32 {
+    return volatile_read(addr as @u32)
+}
+
+act rd64(addr: u64) -> u64 {
+    return volatile_read(addr as @u64)
+}
+
+act bm_ptr() -> @u8 {
+    return pmm_bitmap_base() as @u8
+}
+
+act bit_test(page: u64) -> bool {
+    let bm: @u8 = bm_ptr()
+    let byte: u8 = volatile_read(bm + ((page >> (3 as u64)) as i32))
+    let mask: u8 = (1 as u8) << ((page & (7 as u64)) as u8)
+    return (byte & mask) != (0 as u8)
+}
+
+act bit_set(page: u64) -> void {
+    let bm: @u8 = bm_ptr()
+    let slot: @u8 = bm + ((page >> (3 as u64)) as i32)
+    let cur: u8 = volatile_read(slot)
+    volatile_write(slot, cur | ((1 as u8) << ((page & (7 as u64)) as u8)))
+}
+
+act bit_clear(page: u64) -> void {
+    let bm: @u8 = bm_ptr()
+    let slot: @u8 = bm + ((page >> (3 as u64)) as i32)
+    let cur: u8 = volatile_read(slot)
+    volatile_write(slot, cur & ~((1 as u8) << ((page & (7 as u64)) as u8)))
+}
+
+act range_set_used(start: u64, end: u64) -> void {
+    mut page: u64 = align_down_4096(start) >> (12 as u64)
+    let last: u64 = align_up_4096(end) >> (12 as u64)
+    loop page < last and page < g_pmm_cap {
+        bit_set(page)
+        page += 1
+    }
+}
+
+act range_set_free(start: u64, end: u64) -> void {
+    mut page: u64 = align_up_4096(start) >> (12 as u64)
+    let last: u64 = align_down_4096(end) >> (12 as u64)
+    loop page < last and page < g_pmm_cap {
+        bit_clear(page)
+        page += 1
+    }
+}
+
+act pmm_halt(msg: string) -> void {
+    asm("cli")
+    serial_write(msg)
+    loop {
+        asm("hlt")
+    }
+}
+
+// --- Segregated free-run index (T30) -----------------------------------------
+// Records (GAS pmm_runs, 8192 x 32B): {base_page, len, next+1, spare}.
+// Classes by run length (log2 buckets 0..8), heads in pmm_run_heads.
+// The bitmap remains the allocation truth (double-free checks,
+// counts); runs only index free space for O(1)-ish allocs. If the
+// record pool ever exhausts, g_runs_overflow falls back to the
+// original bitmap scans permanently (runs are then ignored).
+
+act run_class(len: u64) -> u64 {
+    if len <= (1 as u64) { return 0 as u64 }
+    if len <= (3 as u64) { return 1 as u64 }
+    if len <= (7 as u64) { return 2 as u64 }
+    if len <= (15 as u64) { return 3 as u64 }
+    if len <= (31 as u64) { return 4 as u64 }
+    if len <= (63 as u64) { return 5 as u64 }
+    if len <= (127 as u64) { return 6 as u64 }
+    if len <= (255 as u64) { return 7 as u64 }
+    return 8 as u64
+}
+
+act run_rec(idx: u64) -> @u64 {
+    return (pmm_runs_base() + idx * (32 as u64)) as @u64
+}
+
+act run_head_slot(cls: u64) -> @u64 {
+    return (pmm_run_heads_base() + cls * (8 as u64)) as @u64
+}
+
+act run_push(idx: u64) -> void {
+    let rec: @u64 = run_rec(idx)
+    let cls: u64 = run_class(volatile_read(rec + 1))
+    volatile_write(rec + 2, volatile_read(run_head_slot(cls)))
+    volatile_write(run_head_slot(cls), idx + (1 as u64))
+}
+
+act run_unlink(idx: u64, cls: u64) -> bool {
+    mut prev: u64 = 0 as u64
+    mut cur: u64 = volatile_read(run_head_slot(cls))
+    mut guard: u64 = 0 as u64
+    loop cur != (0 as u64) {
+        let ci: u64 = cur - (1 as u64)
+        let nxt: u64 = volatile_read(run_rec(ci) + 2)
+        if ci == idx {
+            if prev == (0 as u64) {
+                volatile_write(run_head_slot(cls), nxt)
+            } else {
+                volatile_write(run_rec(prev - (1 as u64)) + 2, nxt)
+            }
+            return true
+        }
+        prev = cur
+        cur = nxt
+        guard += 1
+        if guard > (100000 as u64) {
+            return false
+        }
+    }
+    return false
+}
+
+act run_reinsert(idx: u64, old_len: u64) -> void {
+    let old_cls: u64 = run_class(old_len)
+    let new_len: u64 = volatile_read(run_rec(idx) + 1)
+    let new_cls: u64 = run_class(new_len)
+    if old_cls != new_cls {
+        run_unlink(idx, old_cls)
+        let rec: @u64 = run_rec(idx)
+        volatile_write(rec + 2, volatile_read(run_head_slot(new_cls)))
+        volatile_write(run_head_slot(new_cls), idx + (1 as u64))
+    }
+}
+
+act run_alloc_rec() -> u64 {
+    if g_run_free_head != (0 as u64) {
+        let idx: u64 = g_run_free_head - (1 as u64)
+        g_run_free_head = volatile_read(run_rec(idx) + 2)
+        return idx + (1 as u64)
+    }
+    if g_run_count >= (8192 as u64) {
+        return 0 as u64
+    }
+    let idx2: u64 = g_run_count
+    g_run_count += 1
+    return idx2 + (1 as u64)
+}
+
+act run_release_rec(idx: u64) -> void {
+    let rec: @u64 = run_rec(idx)
+    volatile_write(rec, 0 as u64)
+    volatile_write(rec + 1, 0 as u64)
+    volatile_write(rec + 2, g_run_free_head)
+    g_run_free_head = idx + (1 as u64)
+}
+
+act run_emit(base: u64, len: u64) -> void {
+    let rp1: u64 = run_alloc_rec()
+    if rp1 == (0 as u64) {
+        g_runs_overflow = true
+        return
+    }
+    let rec: @u64 = run_rec(rp1 - (1 as u64))
+    volatile_write(rec, base)
+    volatile_write(rec + 1, len)
+    run_push(rp1 - (1 as u64))
+}
+
+// Enumerate maximal free runs (starting at the randomized hint and
+// wrapping, preserving per-boot placement variation) into the
+// segregated lists. Called once at the end of pmm_init.
+act pmm_runs_build() -> void {
+    mut cls_i: u64 = 0 as u64
+    loop cls_i < (9 as u64) {
+        volatile_write(run_head_slot(cls_i), 0 as u64)
+        cls_i += 1
+    }
+    g_run_count = 0 as u64
+    g_run_free_head = 0 as u64
+    g_runs_overflow = false
+    mut scanned: u64 = 0 as u64
+    mut page: u64 = g_pmm_hint
+    mut run_base: u64 = 0 as u64
+    mut run_len: u64 = 0 as u64
+    loop scanned < g_pmm_cap {
+        if page >= g_pmm_cap {
+            page = 0 as u64
+            if run_len > (0 as u64) {
+                run_emit(run_base, run_len)
+                run_len = 0 as u64
+            }
+        }
+        if bit_test(page) == false {
+            if run_len == (0 as u64) {
+                run_base = page
+            }
+            run_len += 1
+        } else {
+            if run_len > (0 as u64) {
+                run_emit(run_base, run_len)
+                run_len = 0 as u64
+            }
+        }
+        page += 1
+        scanned += 1
+    }
+    if run_len > (0 as u64) {
+        run_emit(run_base, run_len)
+    }
+    if g_runs_overflow {
+        serial_write("[pmm] free-run index overflow (bitmap fallback)\r\n")
+    }
+}
+
+// --- Initialisation ----------------------------------------------------------
+
+view act pmm_init(mb_info: u64) -> void {
+    g_pmm_cap = 1048576 as u64
+    g_pmm_hint = 0 as u64
+    let bm: @u8 = bm_ptr()
+    mut bi: i32 = 0
+    loop bi < 131072 {
+        volatile_write(bm + bi, 0xFF as u8)
+        bi += 1
+    }
+    klog_hex64("[pmm] mb_info=", mb_info)
+    // Two loader protocols reach us in %ebx/rdi: Multiboot2 info
+    // (GRUB; first u32 = total_size) and the PVH hvm_start_info
+    // (QEMU -kernel with our PVH ELF note; first u32 = magic
+    // 0x336EC578). QEMU prefers PVH, so both must be parsed (M4).
+    // QEMU's PVH layout (verified by GDB-stub guest dump): magic@0,
+    // version@4, cmdline_paddr@24=0x560, memmap_paddr@40=0x15c8,
+    // memmap_entries@48=7, entries {u64 addr,u64 size,u32 type,u32}.
+    mut total: u64 = 0 as u64
+    mut is_pvh: bool = false
+    mut pvh_map: u64 = 0 as u64
+    mut pvh_entries: u64 = 0 as u64
+    if mb_info != (0 as u64) {
+        let first: u32 = rd32(mb_info)
+        if first == (0x336EC578 as u32) {
+            is_pvh = true
+        } else {
+            total = first as u64
+        }
+    }
+    if is_pvh == false {
+        klog_dec("[pmm] mb_info bytes=", total)
+    }
+
+    let kend: u64 = align_up_4096(kernel_end_addr() - hh_base())
+    mut found: bool = false
+    mut ram_top: u64 = 0 as u64
+    if is_pvh {
+        // hvm_start_info (QEMU layout, GDB-verified): memmap_paddr
+        // @40, memmap_entries @48; entries are
+        // {u64 addr, u64 size, u32 type, u32 reserved}, type 1 = RAM.
+        pvh_map = rd64(mb_info + (40 as u64))
+        pvh_entries = rd32(mb_info + (48 as u64)) as u64
+        klog_dec("[pmm] PVH memmap entries=", pvh_entries)
+        if pvh_entries <= (1024 as u64) and pvh_map != (0 as u64) {
+            mut e: u64 = 0 as u64
+            loop e < pvh_entries {
+                let eoff: u64 = e * (24 as u64)
+                let addr: u64 = rd64(pvh_map + eoff)
+                let size: u64 = rd64(pvh_map + eoff + (8 as u64))
+                let typ: u64 = rd32(pvh_map + eoff + (16 as u64)) as u64
+                if typ == (1 as u64) and size != (0 as u64) {
+                    range_set_free(addr, addr + size)
+                    if addr + size > ram_top {
+                        ram_top = addr + size
+                    }
+                    found = true
+                }
+                e += 1
+            }
+        }
+        // PVH boot modules (T13): nr_modules@12, modlist_paddr@16,
+        // entries {u64 paddr, u64 size, ...} (stride >= 16; use 32
+        // per Xen hvm_modlist_entry with reserved fields).
+        let nmod: u64 = rd32(mb_info + (12 as u64)) as u64
+        let modlist: u64 = rd64(mb_info + (16 as u64))
+        if nmod > (0 as u64) and modlist != (0 as u64) {
+            mut mi: u64 = 0 as u64
+            loop mi < nmod and mi < (8 as u64) {
+                let maddr: u64 = rd64(modlist + mi * (32 as u64))
+                let msize: u64 = rd64(modlist + mi * (32 as u64) + (8 as u64))
+                let mb: @u64 = (boot_modules_base() + g_mod_count * (16 as u64)) as @u64
+                volatile_write(mb, maddr)
+                volatile_write(mb + 1, msize)
+                g_mod_count += 1
+                mi += 1
+            }
+        }
+    }
+    if is_pvh == false and mb_info != (0 as u64) and total >= (16 as u64) and total < (1048576 as u64) {
+        mut off: u64 = 8 as u64
+        mut done: bool = false
+        loop off + (8 as u64) <= total and done == false {
+            let tag_type: u64 = rd32(mb_info + off) as u64
+            let tag_size: u64 = rd32(mb_info + off + (4 as u64)) as u64
+
+            if tag_size < (8 as u64) or off + tag_size > total {
+                serial_write("[pmm] bad tag size, stopping parse\r\n")
+                done = true
+            } else if tag_type == (0 as u64) {
+                done = true
+            } else if tag_type == (3 as u64) {
+                if g_mod_count < (8 as u64) and tag_size >= (16 as u64) {
+                    let mstart: u64 = rd32(mb_info + off + (8 as u64)) as u64
+                    let mend: u64 = rd32(mb_info + off + (12 as u64)) as u64
+                    let mb: @u64 = (boot_modules_base() + g_mod_count * (16 as u64)) as @u64
+                    volatile_write(mb, mstart)
+                    volatile_write(mb + 1, mend - mstart)
+                    g_mod_count += 1
+                }
+            } else if tag_type == (4 as u64) {
+                // Strict validation (T10/T11): GRUB/Limine payloads here
+                // did not decode as entry_size/count in practice, so
+                // require the exact spec entry_size=24 and derive the
+                // count from the tag size; anything else falls through
+                // to the conservative fallback range below (safe).
+                let entry_size: u64 = rd32(mb_info + off + (8 as u64)) as u64
+                if entry_size == (24 as u64) and tag_size >= (40 as u64) and (tag_size - (16 as u64)) % (24 as u64) == (0 as u64) {
+                    let count: u64 = (tag_size - (16 as u64)) / (24 as u64)
+                    if count <= (4096 as u64) {
+                        mut e: u64 = 0 as u64
+                        loop e < count {
+                            let eoff: u64 = off + (16 as u64) + e * entry_size
+                            let addr: u64 = rd64(mb_info + eoff)
+                            let len: u64 = rd64(mb_info + eoff + (8 as u64))
+                            let typ: u64 = rd32(mb_info + eoff + (16 as u64)) as u64
+                            if typ == (1 as u64) and len != (0 as u64) and addr < (4294967296 as u64) {
+                                range_set_free(addr, addr + len)
+                                if addr + len > ram_top {
+                                    ram_top = addr + len
+                                }
+                                found = true
+                            }
+                            e += 1
+                        }
+                    }
+                }
+            }
+            if done == false {
+                off = off + ((tag_size + (7 as u64)) & ~(7 as u64))
+            }
+        }
+    }
+    if found == false {
+        serial_write("[pmm] no usable mmap entry, fallback [kernel_end,128MiB)\r\n")
+        range_set_free(kend, 134217728 as u64)
+        ram_top = 134217728 as u64
+    }
+    // Always reserve: low 1 MiB + kernel image (incl. current page
+    // tables/stacks) and the Multiboot2 info block itself.
+    range_set_used(0 as u64, kend)
+    if is_pvh == false and mb_info != (0 as u64) and total >= (16 as u64) and total < (1048576 as u64) {
+        range_set_used(mb_info, mb_info + total)
+    }
+    if is_pvh and pvh_map != (0 as u64) {
+        range_set_used(pvh_map, pvh_map + pvh_entries * (24 as u64))
+    }
+    // Boot modules are resident data (initrd/ramdisk): reserve
+    // their pages so the allocator can never hand them out (T68).
+    mut mdi: u64 = 0 as u64
+    loop mdi < g_mod_count {
+        let mb2: @u64 = (boot_modules_base() + mdi * (16 as u64)) as @u64
+        let maddr: u64 = volatile_read(mb2)
+        let msize: u64 = volatile_read(mb2 + 1)
+        if maddr != (0 as u64) and msize != (0 as u64) {
+            range_set_used(maddr, maddr + msize)
+        }
+        mdi += 1
+    }
+    mut free_count: u64 = 0 as u64
+    mut page: u64 = 0 as u64
+    loop page < g_pmm_cap {
+        if bit_test(page) == false {
+            free_count += 1
+        }
+        page += 1
+    }
+    g_pmm_free = free_count
+    // Randomized allocation hint (T27): first-fit scans start at a
+    // TSC-derived page so kernel object addresses (slabs, stacks,
+    // tables) vary per boot. (Kernel code/data base stays fixed —
+    // absolute-linked image at a loader-fixed p_paddr; see gap 5.5.)
+    mut hint_span: u64 = g_pmm_cap - (kend >> (12 as u64))
+    if hint_span == (0 as u64) {
+        hint_span = 1 as u64
+    }
+    g_pmm_hint = (kend >> (12 as u64)) + (pmm_rdtsc() % hint_span)
+    klog_hex64("[pmm] alloc hint=", g_pmm_hint << (12 as u64))
+    pmm_runs_build()
+    klog_dec("[pmm] free pages=", free_count)
+    klog_hex64("[pmm] ram_top=", ram_top)
+    klog_dec("[pmm] boot modules=", g_mod_count)
+    serial_write("[pmm] ready\r\n")
+}
+
+// --- Allocation (SMP-safe since T4: IRQ-safe spinlock, cli-held) -------------
+// Self-contained (no mutex.vl import: mutex -> cpu -> pmm would cycle).
+// Acquisition saves RFLAGS + cli so a same-CPU preemption can never
+// deadlock on the lock; the holder on another CPU always progresses.
+// pmm_init is intentionally unlocked: it runs before any AP starts.
+
+mut g_pmm_lock: u64 = 0 as u64
+
+act pmm_lock_acquire() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    mut held: bool = false
+    loop held == false {
+        mut want: u64 = 1 as u64
+        asm("lock xchg %0, (%1)" : "+r"(want) : "r"(@g_pmm_lock) : "memory")
+        if want == (0 as u64) {
+            held = true
+        } else {
+            asm("pause" ::: "memory")
+        }
+    }
+    return flags
+}
+
+act pmm_lock_release(flags: u64) -> void {
+    asm("" ::: "memory")
+    volatile_write(@g_pmm_lock, 0 as u64)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+}
+
+view act boot_module_count() -> u64 {
+    return g_mod_count
+}
+
+view act boot_module_addr(idx: u64) -> u64 {
+    if idx >= g_mod_count {
+        return 0 as u64
+    }
+    return volatile_read((boot_modules_base() + idx * (16 as u64)) as @u64)
+}
+
+view act boot_module_size(idx: u64) -> u64 {
+    if idx >= g_mod_count {
+        return 0 as u64
+    }
+    return volatile_read((boot_modules_base() + idx * (16 as u64) + (8 as u64)) as @u64)
+}
+
+view act pmm_ram_limit() -> u64 {
+    return g_pmm_cap << (12 as u64)
+}
+
+view act pmm_free_count() -> u64 {
+    let flags: u64 = pmm_lock_acquire()
+    let n: u64 = g_pmm_free
+    pmm_lock_release(flags)
+    return n
+}
+
+view act pmm_alloc_page() -> u64 {
+    let flags: u64 = pmm_lock_acquire()
+    mut result: u64 = 0 as u64
+    if g_runs_overflow == false {
+        // Segregated fast path (T30): class-0 head, else split the
+        // smallest larger run.
+        mut cls: u64 = 0 as u64
+        loop cls < (9 as u64) and result == (0 as u64) {
+            let headp: u64 = volatile_read(run_head_slot(cls))
+            if headp != (0 as u64) {
+                let idx: u64 = headp - (1 as u64)
+                let rec: @u64 = run_rec(idx)
+                let base: u64 = volatile_read(rec)
+                let len: u64 = volatile_read(rec + 1)
+                if len == (1 as u64) {
+                    volatile_write(run_head_slot(cls), volatile_read(rec + 2))
+                    run_release_rec(idx)
+                } else {
+                    volatile_write(rec, base + (1 as u64))
+                    volatile_write(rec + 1, len - (1 as u64))
+                    run_reinsert(idx, len)
+                }
+                bit_set(base)
+                g_pmm_free -= 1
+                result = base << (12 as u64)
+            }
+            cls += 1
+        }
+    }
+    if result == (0 as u64) and g_runs_overflow {
+        mut scanned: u64 = 0 as u64
+        mut page: u64 = g_pmm_hint
+        loop scanned < g_pmm_cap and result == (0 as u64) {
+            if page >= g_pmm_cap {
+                page = 0 as u64
+            }
+            if page != (0 as u64) and bit_test(page) == false {
+                bit_set(page)
+                g_pmm_free -= 1
+                g_pmm_hint = page + (1 as u64)
+                result = page << (12 as u64)
+            }
+            page += 1
+            scanned += 1
+        }
+    }
+    pmm_lock_release(flags)
+    return result
+}
+
+// NUMA-aware single-page allocation (T30): first page of a run
+// inside the node's SRAT range; falls back to any page when the
+// node is absent/full or no SRAT was parsed.
+view act pmm_alloc_page_node(node: u64) -> u64 {
+    if node >= acpi_node_count() {
+        return pmm_alloc_page()
+    }
+    let nbp: u64 = acpi_node_base(node) >> (12 as u64)
+    let nep: u64 = acpi_node_end(node) >> (12 as u64)
+    if nep <= nbp {
+        return pmm_alloc_page()
+    }
+    let flags: u64 = pmm_lock_acquire()
+    mut result: u64 = 0 as u64
+    if g_runs_overflow == false {
+        mut ri: u64 = 0 as u64
+        loop ri < g_run_count and result == (0 as u64) {
+            let rec: @u64 = run_rec(ri)
+            let rb: u64 = volatile_read(rec)
+            let rl: u64 = volatile_read(rec + 1)
+            if rl > (0 as u64) and rb < nep and rb + rl > nbp {
+                mut take: u64 = rb
+                if take < nbp {
+                    take = nbp
+                }
+                let left_len: u64 = take - rb
+                let right_len: u64 = (rb + rl) - (take + (1 as u64))
+                if left_len == (0 as u64) {
+                    if rl == (1 as u64) {
+                        run_unlink(ri, run_class(rl))
+                        run_release_rec(ri)
+                    } else {
+                        volatile_write(rec, take + (1 as u64))
+                        volatile_write(rec + 1, rl - (1 as u64))
+                        run_reinsert(ri, rl)
+                    }
+                } else {
+                    volatile_write(rec + 1, left_len)
+                    run_reinsert(ri, rl)
+                    if right_len > (0 as u64) {
+                        let nrp: u64 = run_alloc_rec()
+                        if nrp == (0 as u64) {
+                            g_runs_overflow = true
+                        } else {
+                            let nrec: @u64 = run_rec(nrp - (1 as u64))
+                            volatile_write(nrec, take + (1 as u64))
+                            volatile_write(nrec + 1, right_len)
+                            run_push(nrp - (1 as u64))
+                        }
+                    }
+                }
+                bit_set(take)
+                g_pmm_free -= 1
+                result = take << (12 as u64)
+            }
+            ri += 1
+        }
+    }
+    pmm_lock_release(flags)
+    if result != (0 as u64) {
+        return result
+    }
+    return pmm_alloc_page()
+}
+
+view act pmm_alloc_contig(n: u64) -> u64 {
+    if n == (0 as u64) {
+        return 0 as u64
+    }
+    let flags: u64 = pmm_lock_acquire()
+    mut result: u64 = 0 as u64
+    if g_runs_overflow == false {
+        // Segregated first-fit over run classes >= run_class(n).
+        let want_cls: u64 = run_class(n)
+        mut cls: u64 = want_cls
+        loop cls < (9 as u64) and result == (0 as u64) {
+            mut cur: u64 = volatile_read(run_head_slot(cls))
+            mut prev: u64 = 0 as u64
+            loop cur != (0 as u64) and result == (0 as u64) {
+                let idx: u64 = cur - (1 as u64)
+                let rec: @u64 = run_rec(idx)
+                let nxt: u64 = volatile_read(rec + 2)
+                let base: u64 = volatile_read(rec)
+                let len: u64 = volatile_read(rec + 1)
+                if len >= n {
+                    if prev == (0 as u64) {
+                        volatile_write(run_head_slot(cls), nxt)
+                    } else {
+                        volatile_write(run_rec(prev - (1 as u64)) + 2, nxt)
+                    }
+                    if len > n {
+                        volatile_write(rec, base + n)
+                        volatile_write(rec + 1, len - n)
+                        run_push(idx)
+                    } else {
+                        run_release_rec(idx)
+                    }
+                    mut p: u64 = base
+                    loop p < base + n {
+                        bit_set(p)
+                        p += 1
+                    }
+                    g_pmm_free -= n
+                    result = base << (12 as u64)
+                }
+                prev = cur
+                cur = nxt
+            }
+            cls += 1
+        }
+    }
+    if result == (0 as u64) and g_runs_overflow {
+        mut run_start: u64 = 0 as u64
+        mut run_len: u64 = 0 as u64
+        mut page: u64 = 1 as u64
+        loop page < g_pmm_cap and result == (0 as u64) {
+            if bit_test(page) == false {
+                if run_len == (0 as u64) {
+                    run_start = page
+                }
+                run_len += 1
+                if run_len >= n {
+                    mut p: u64 = run_start
+                    loop p < run_start + n {
+                        bit_set(p)
+                        p += 1
+                    }
+                    g_pmm_free -= n
+                    result = run_start << (12 as u64)
+                }
+            } else {
+                run_len = 0 as u64
+            }
+            page += 1
+        }
+    }
+    pmm_lock_release(flags)
+    return result
+}
+
+view act pmm_free_page(addr: u64) -> void {
+    let flags: u64 = pmm_lock_acquire()
+    if addr == (0 as u64) {
+        pmm_halt("[pmm] free of page 0\r\n")
+    }
+    if (addr & (4095 as u64)) != (0 as u64) {
+        pmm_halt("[pmm] free of unaligned address\r\n")
+    }
+    let page: u64 = addr >> (12 as u64)
+    if page >= g_pmm_cap {
+        pmm_halt("[pmm] free out of range\r\n")
+    }
+    if bit_test(page) == false {
+        serial_write("[pmm] DOUBLE FREE page=")
+        klog_dec("", page)
+        pmm_halt("[pmm] halted: double free\r\n")
+    }
+    bit_clear(page)
+    g_pmm_free += 1
+    if g_runs_overflow == false {
+        // Insert/merge into the segregated run index (T30).
+        mut pred: u64 = 0 as u64
+        mut succ: u64 = 0 as u64
+        mut ri: u64 = 0 as u64
+        loop ri < g_run_count {
+            let rec2: @u64 = run_rec(ri)
+            let rb: u64 = volatile_read(rec2)
+            let rl: u64 = volatile_read(rec2 + 1)
+            if rl > (0 as u64) {
+                if rb + rl == page {
+                    pred = ri + (1 as u64)
+                }
+                if rb == page + (1 as u64) {
+                    succ = ri + (1 as u64)
+                }
+            }
+            ri += 1
+        }
+        if pred != (0 as u64) and succ != (0 as u64) and pred != succ {
+            let prec: @u64 = run_rec(pred - (1 as u64))
+            let sold: u64 = volatile_read(prec + 1)
+            let slen: u64 = volatile_read(run_rec(succ - (1 as u64)) + 1)
+            run_unlink(succ - (1 as u64), run_class(slen))
+            run_release_rec(succ - (1 as u64))
+            volatile_write(prec + 1, sold + (1 as u64) + slen)
+            run_reinsert(pred - (1 as u64), sold)
+        } else if pred != (0 as u64) {
+            let prec2: @u64 = run_rec(pred - (1 as u64))
+            let sold2: u64 = volatile_read(prec2 + 1)
+            volatile_write(prec2 + 1, sold2 + (1 as u64))
+            run_reinsert(pred - (1 as u64), sold2)
+        } else if succ != (0 as u64) {
+            let srec: @u64 = run_rec(succ - (1 as u64))
+            let sold3: u64 = volatile_read(srec + 1)
+            volatile_write(srec, page)
+            volatile_write(srec + 1, sold3 + (1 as u64))
+            run_reinsert(succ - (1 as u64), sold3)
+        } else {
+            let nrp: u64 = run_alloc_rec()
+            if nrp == (0 as u64) {
+                g_runs_overflow = true
+            } else {
+                let nrec: @u64 = run_rec(nrp - (1 as u64))
+                volatile_write(nrec, page)
+                volatile_write(nrec + 1, 1 as u64)
+                run_push(nrp - (1 as u64))
+            }
+        }
+    }
+    if page < g_pmm_hint {
+        g_pmm_hint = page
+    }
+    pmm_lock_release(flags)
+}

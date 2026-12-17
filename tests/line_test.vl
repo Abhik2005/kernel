@@ -1,0 +1,106 @@
+// line_test.vl — serial line discipline test (ROADMAP T43, gap 10.1).
+//
+// Launches USER_L.ELF (tests/user_line.vl, LBA768) as thread 1.
+// The user switches fd 0 to cooked+echo, then the kernel
+// injects bytes through serial_rx_inject_byte (the same code
+// path as IRQ RX): "ab<BS>c\n" (backspace editing + echo), a
+// partial line + ^C (discard + SIGINT to the reader) + "z\n",
+// and finally one raw byte after the user switches back. The
+// user verifies each read and exits 110.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act inject_str(s: string) -> void {
+    mut i: i32 = 0
+    loop s[i] != (0 as u8) {
+        serial_rx_inject_byte(s[i])
+        i += 1
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo line discipline test (T43) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let cr3: u64 = sched_new_address_space(1 as u64)
+    if cr3 == (0 as u64) {
+        ok = false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_at(768 as u32, elf_size_at(22 as u32))
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    if loaded == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    klog_dec("[line] load ok=", bool2u64(loaded))
+    serial_write("[line] program launched\r\n")
+    // Let the user install its handler and switch to cooked+echo.
+    sched_sleep(200 as u64)
+    serial_write("[line] injecting edited line\r\n")
+    inject_str("ab\x7fc\n")
+    sched_sleep(300 as u64)
+    serial_write("[line] injecting ctrl-C + line\r\n")
+    inject_str("xy\x03z\n")
+    if serial_ctrlc_take() {
+        sig_send(serial_reader(), 2 as u64)
+    }
+    sched_sleep(300 as u64)
+    serial_write("[line] injecting raw byte\r\n")
+    inject_str("q")
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    let code: u64 = sched_exit_code(1 as u64)
+    serial_write("[line] user exited code=")
+    klog_dec("", code)
+    if code != (110 as u64) {
+        ok = false
+    }
+    klog_dec("[line] test ok=", bool2u64(ok))
+    serial_write("[line] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

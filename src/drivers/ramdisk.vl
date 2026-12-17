@@ -1,0 +1,65 @@
+// ramdisk.vl — RAM-disk block device over boot module 0 (T68-lite).
+//
+// The first Multiboot2/PVH boot module (the initrd image) is
+// treated as a read/write sector device residing in reserved
+// RAM (pages reserved in pmm_init, identity-mapped). Sector
+// size is fixed at 512 bytes; the device size floors to whole
+// sectors. Copies go through volatile accesses, so callers may
+// pass any kernel VA as the transfer buffer.
+use "serial.vl"
+use "../mm/pmm.vl"
+
+mut g_rd_base: u64 = 0 as u64
+mut g_rd_sectors: u64 = 0 as u64
+mut g_rd_ok: bool = false
+
+view act ramdisk_present() -> bool {
+    return g_rd_ok
+}
+
+view act ramdisk_sectors() -> u64 {
+    return g_rd_sectors
+}
+
+view act ramdisk_init() -> bool {
+    if boot_module_count() == (0 as u64) {
+        serial_write("[ramdisk] no boot module\r\n")
+        return false
+    }
+    let addr: u64 = boot_module_addr(0 as u64)
+    let size: u64 = boot_module_size(0 as u64)
+    if addr == (0 as u64) or size < (512 as u64) {
+        serial_write("[ramdisk] module too small\r\n")
+        return false
+    }
+    g_rd_base = addr
+    g_rd_sectors = size / (512 as u64)
+    g_rd_ok = true
+    klog_dec("[ramdisk] sectors=", g_rd_sectors)
+    serial_write("[ramdisk] ready\r\n")
+    return true
+}
+
+act rd_copy(dst: u64, src: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+        i += 1
+    }
+}
+
+view act ramdisk_read(sector: u64, dst: u64) -> bool {
+    if g_rd_ok == false or sector >= g_rd_sectors {
+        return false
+    }
+    rd_copy(dst, g_rd_base + sector * (512 as u64))
+    return true
+}
+
+view act ramdisk_write(sector: u64, src: u64) -> bool {
+    if g_rd_ok == false or sector >= g_rd_sectors {
+        return false
+    }
+    rd_copy(g_rd_base + sector * (512 as u64), src)
+    return true
+}

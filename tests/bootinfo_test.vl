@@ -1,0 +1,48 @@
+// bootinfo_test.vl — boot module parsing test (ROADMAP T13).
+//
+// Works under both loaders: GRUB multiboot2 module tag (type 3,
+// via `module2` in grub.cfg) and QEMU PVH -initrd modlist. Verifies
+// count >= 1, module 0 size sane, and its first 10 bytes match the
+// VELINITRD1 fixture written by tests/make_disk.py.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo bootinfo test (T13) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    let n: u64 = boot_module_count()
+    klog_dec("[bootinfo] modules=", n)
+    mut ok: bool = n >= (1 as u64)
+    if ok {
+        let a0: u64 = boot_module_addr(0 as u64)
+        let s0: u64 = boot_module_size(0 as u64)
+        klog_dec("[bootinfo] mod0 size=", s0)
+        if s0 < (512 as u64) {
+            ok = false
+        }
+        mut i: i32 = 0
+        loop i < 10 {
+            if volatile_read((a0 + (i as u64)) as @u8) != "VELINITRD1"[i] {
+                ok = false
+            }
+            i += 1
+        }
+    }
+    klog_dec("[bootinfo] module ok=", bool2u64(ok))
+    serial_write("[bootinfo] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

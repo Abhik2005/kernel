@@ -1,0 +1,545 @@
+// serial.vl â€” COM1 (16550 UART @ 0x3F8) polled serial driver + klog.
+// Shared by kmain.vl, cpu.vl (IRQ-context logging) and pf_test.vl.
+// All exported acts are `view` (cross-file visibility, SPEC Â§2.16).
+//
+// Output locking (T3/gap 4.2): every public writer acquires the
+// serial lock around its WHOLE message. Acquisition saves RFLAGS,
+// cli's (so a same-CPU interrupt/timer dispatch can never re-enter
+// and deadlock on the lock it interrupted), does a `lock xchg` spin
+// (other CPUs' holders still progress), and release restores flags.
+// Panic output in panic.c bypasses this by design (single-CPU halt).
+
+// --- Port I/O (inline asm) --------------------------------------------------
+
+view act outb(port: u16, val: u8) -> void {
+    asm("outb %0, %1": : "a" (val), "Nd" (port))
+}
+
+view act inb(port: u16) -> u8 {
+    mut val: u8 = 0 as u8
+    asm("inb %1, %0": "=a" (val): "Nd" (port))
+    return val
+}
+
+use "fb.vl"
+
+extern act serial_rx_base() -> u64
+extern act serial_line_base() -> u64
+extern act log_ring_base() -> u64
+extern act log_line_cur_base() -> u64
+
+mut g_rx_head: u64 = 0 as u64
+mut g_rx_tail: u64 = 0 as u64
+mut g_rx_dropped: u64 = 0 as u64
+
+// Line discipline (T43/gap 10.1): cooked mode assembles lines
+// in serial_line (cpu_data.S) — backspace editing, CR/LF ->
+// newline, only complete lines are readable; raw mode (default)
+// feeds the RX ring directly. Echo (either mode) writes input
+// back to TX as it is processed. ^C in cooked mode discards the
+// partial line and flags SIGINT for the console reader thread
+// (cpu.vl vec34 posts it via sig_send).
+mut g_cooked: u64 = 0 as u64
+mut g_echo: u64 = 0 as u64
+mut g_line_len: u64 = 0 as u64
+mut g_line_ready: u64 = 0 as u64
+mut g_ld_dropped: u64 = 0 as u64
+mut g_ctrlc_pending: u64 = 0 as u64
+mut g_console_reader: i64 = (0 as i64) - (1 as i64)
+
+view act serial_mode_get() -> u64 {
+    return g_cooked | (g_echo << (1 as u64))
+}
+
+view act serial_set_reader(idx: i64) -> void {
+    g_console_reader = idx
+}
+
+view act serial_reader() -> i64 {
+    return g_console_reader
+}
+
+view act serial_ctrlc_take() -> bool {
+    if g_ctrlc_pending != (0 as u64) {
+        g_ctrlc_pending = 0 as u64
+        return true
+    }
+    return false
+}
+
+view act serial_line_dropped() -> u64 {
+    return g_ld_dropped
+}
+
+act serial_ring_push(ch: u8) -> void {
+    let next: u64 = (g_rx_head + (1 as u64)) & (0xFF as u64)
+    if next == g_rx_tail {
+        g_rx_dropped += 1
+    } else {
+        volatile_write((serial_rx_base() + g_rx_head) as @u8, ch)
+        g_rx_head = next
+    }
+}
+
+act serial_ld_echo(ch: u8) -> void {
+    if g_echo == (0 as u64) {
+        return
+    }
+    if ch == (13 as u8) or ch == (10 as u8) {
+        serial_putc(13 as u8)
+        serial_putc(10 as u8)
+    } else {
+        serial_putc(ch)
+    }
+}
+
+view act serial_ld_process(ch: u8) -> void {
+    if g_cooked == (0 as u64) {
+        serial_ring_push(ch)
+        serial_ld_echo(ch)
+        return
+    }
+    if ch == (3 as u8) {
+        g_line_len = g_line_ready
+        g_ctrlc_pending = 1 as u64
+        return
+    }
+    if ch == (8 as u8) or ch == (127 as u8) {
+        if g_line_len > g_line_ready {
+            g_line_len -= 1
+            if g_echo != (0 as u64) {
+                serial_putc(8 as u8)
+                serial_putc(32 as u8)
+                serial_putc(8 as u8)
+            }
+        }
+        return
+    }
+    if g_line_len >= (256 as u64) {
+        g_ld_dropped += 1
+        return
+    }
+    let base: u64 = serial_line_base()
+    if ch == (13 as u8) or ch == (10 as u8) {
+        volatile_write((base + g_line_len) as @u8, 10 as u8)
+        g_line_len += 1
+        g_line_ready = g_line_len
+        serial_ld_echo(ch)
+        return
+    }
+    volatile_write((base + g_line_len) as @u8, ch)
+    g_line_len += 1
+    serial_ld_echo(ch)
+}
+
+// Test hook (T43): feed one byte through the line discipline
+// exactly as if received from the UART (no hardware involved).
+view act serial_rx_inject_byte(ch: u8) -> void {
+    serial_ld_process(ch)
+}
+
+view act serial_set_mode(cooked: u64, echo: u64) -> u64 {
+    let old: u64 = g_cooked | (g_echo << (1 as u64))
+    g_echo = echo
+    if cooked != (0 as u64) {
+        g_cooked = 1 as u64
+        loop g_rx_head != g_rx_tail {
+            let ch: u8 = volatile_read((serial_rx_base() + g_rx_tail) as @u8)
+            g_rx_tail = (g_rx_tail + (1 as u64)) & (0xFF as u64)
+            serial_ld_process(ch)
+        }
+    } else {
+        g_cooked = 0 as u64
+    }
+    return old
+}
+
+// --- COM1 serial port (16550 UART at 0x3F8) --------------------------------
+
+view act serial_init() -> void {
+    outb(0x3F9 as u16, 0x00 as u8) // disable all interrupts
+    outb(0x3FB as u16, 0x80 as u8) // enable DLAB (set baud rate divisor)
+    outb(0x3F8 as u16, 0x01 as u8) // divisor lo: 115200 baud
+    outb(0x3F9 as u16, 0x00 as u8) // divisor hi
+    outb(0x3FB as u16, 0x03 as u8) // 8 bits, no parity, 1 stop bit
+    outb(0x3FA as u16, 0xC7 as u8) // enable FIFO, clear RX/TX, 14-byte threshold
+    outb(0x3FC as u16, 0x0B as u8) // DTR + RTS + OUT2
+}
+
+// --- IRQ-driven RX (T17): COM1 IRQ4 -> IOAPIC pin 4 -> vector 34 -----------
+// Ring lives in cpu_data.S (serial_rx_ring, 256 B). serial_rx_drain runs
+// in IRQ context (BSP only: the redirect targets the BSP LAPIC), so the
+// bare head/tail scalars need no lock. IER stays 0 in PIC-fallback boots
+// (serial_irq_enable is called only from the APIC path in apic_enable).
+// Bytes pass through the line discipline (T43) before landing in the
+// ring (raw) or the cooked line buffer.
+
+view act serial_irq_enable() -> void {
+    outb(0x3F9 as u16, 0x01 as u8) // IER: received-data-available only
+}
+
+view act serial_rx_drain() -> void {
+    loop (inb(0x3FD as u16) & (0x01 as u8)) != (0 as u8) {
+        let ch: u8 = inb(0x3F8 as u16)
+        serial_ld_process(ch)
+    }
+}
+
+view act serial_rx_available() -> bool {
+    return g_rx_head != g_rx_tail
+}
+
+view act serial_rx_read() -> u8 {
+    if g_rx_head == g_rx_tail {
+        return 0 as u8
+    }
+    let ch: u8 = volatile_read((serial_rx_base() + g_rx_tail) as @u8)
+    g_rx_tail = (g_rx_tail + (1 as u64)) & (0xFF as u64)
+    return ch
+}
+
+view act serial_rx_dropped() -> u64 {
+    return g_rx_dropped
+}
+
+// Nonblocking drain of up to `max` buffered RX bytes into dst;
+// returns the count copied. Cooked mode: only bytes of complete
+// lines (up to the last newline) are returned. Any cooked
+// leftover (mode switched back to raw) drains before the ring.
+view act serial_read_buf(dst: u64, max: u64) -> u64 {
+    mut n: u64 = 0 as u64
+    let base: u64 = serial_line_base()
+    mut avail: u64 = g_line_len
+    if g_cooked != (0 as u64) {
+        avail = g_line_ready
+        // Line-at-a-time reads: cap at the first newline so a
+        // reader never receives several buffered lines in one
+        // read (shell read_line semantics; leftover stays queued
+        // via the shift-down below).
+        mut fi: u64 = 0 as u64
+        mut found: bool = false
+        loop fi < avail and found == false {
+            if volatile_read((base + fi) as @u8) == (10 as u8) {
+                avail = fi + (1 as u64)
+                found = true
+            }
+            fi += 1
+        }
+    }
+    loop n < max and n < avail {
+        volatile_write((dst + n) as @u8, volatile_read((base + n) as @u8))
+        n += 1
+    }
+    if n > (0 as u64) {
+        mut si: u64 = n
+        loop si < g_line_len {
+            volatile_write((base + (si - n)) as @u8, volatile_read((base + si) as @u8))
+            si += 1
+        }
+        g_line_len -= n
+        if g_line_ready >= n {
+            g_line_ready -= n
+        } else {
+            g_line_ready = 0 as u64
+        }
+    }
+    loop n < max and serial_rx_available() {
+        volatile_write((dst + n) as @u8, serial_rx_read())
+        n += 1
+    }
+    return n
+}
+
+// --- Serial lock --------------------------------------------------------------
+
+mut g_serial_lock: u64 = 0 as u64
+
+act serial_lock_acquire() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    mut held: bool = false
+    loop held == false {
+        mut want: u64 = 1 as u64
+        asm("lock xchg %0, (%1)" : "+r"(want) : "r"(@g_serial_lock) : "memory")
+        if want == (0 as u64) {
+            held = true
+        } else {
+            asm("pause" ::: "memory")
+        }
+    }
+    return flags
+}
+
+act serial_lock_release(flags: u64) -> void {
+    asm("" ::: "memory")
+    volatile_write(@g_serial_lock, 0 as u64)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+}
+
+// --- Raw unlocked writers (call only with the lock held) ----------------------
+
+// Log ring (T73/gap 11.5): every serial line is mirrored into a
+// 128 x 96 B ring (drop-oldest) for post-mortem inspection via
+// log_ring_copy. Assembly happens here because serial_putc_raw
+// is the single choke point for all serial output.
+mut g_log_line_len: u64 = 0 as u64
+mut g_log_head: u64 = 0 as u64
+mut g_log_count: u64 = 0 as u64
+
+act log_ring_feed(ch: u8) -> void {
+    if ch == (10 as u8) {
+        let dst: u64 = log_ring_base() + g_log_head * (96 as u64)
+        let src: u64 = log_line_cur_base()
+        mut i: u64 = 0 as u64
+        loop i < g_log_line_len {
+            volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+            i += 1
+        }
+        volatile_write((dst + g_log_line_len) as @u8, 0 as u8)
+        g_log_head = (g_log_head + (1 as u64)) % (128 as u64)
+        if g_log_count < (128 as u64) {
+            g_log_count += 1
+        }
+        g_log_line_len = 0 as u64
+        return
+    }
+    if ch == (13 as u8) {
+        return
+    }
+    if g_log_line_len < (95 as u64) {
+        volatile_write((log_line_cur_base() + g_log_line_len) as @u8, ch)
+        g_log_line_len += 1
+    }
+}
+
+view act log_ring_count() -> u64 {
+    return g_log_count
+}
+
+// Copy retained line `idx` (0 = oldest) into dst; returns bytes.
+view act log_ring_copy(idx: u64, dst: u64, max: u64) -> u64 {
+    if idx >= g_log_count {
+        return 0 as u64
+    }
+    let start: u64 = (g_log_head + (128 as u64) - g_log_count) % (128 as u64)
+    let slot: u64 = (start + idx) % (128 as u64)
+    let src: u64 = log_ring_base() + slot * (96 as u64)
+    mut n: u64 = 0 as u64
+    loop n < max and volatile_read((src + n) as @u8) != (0 as u8) {
+        volatile_write((dst + n) as @u8, volatile_read((src + n) as @u8))
+        n += 1
+    }
+    return n
+}
+
+act serial_putc_raw(ch: u8) -> void {
+    // Poll Line Status Register THR-empty bit (0x20), bounded
+    // (T50: a dead UART must not hang panic paths); preserved
+    // because asm(...) lowers to __asm__ __volatile__.
+    mut guard: u64 = 0 as u64
+    loop (inb(0x3FD as u16) & (0x20 as u8)) == (0 as u8) and guard < (1000000 as u64) {
+        guard += 1
+    }
+    outb(0x3F8 as u16, ch)
+    log_ring_feed(ch)
+}
+
+act serial_write_raw(msg: string) -> void {
+    mut i: i32 = 0
+    loop msg[i] != (0 as u8) {
+        serial_putc_raw(msg[i])
+        i += 1
+    }
+}
+
+// --- Public locked writers ------------------------------------------------------
+
+// Unmirrored writers (keyboard debug logs): same serial bytes,
+// no display mirror, so interactive console input stays clean
+// while the serial log keeps its key:/key-up: lines (T54-shell).
+view act serial_putc_nm(ch: u8) -> void {
+    let flags: u64 = serial_lock_acquire()
+    serial_putc_raw(ch)
+    serial_lock_release(flags)
+}
+
+view act serial_write_nm(msg: string) -> void {
+    let flags: u64 = serial_lock_acquire()
+    serial_write_raw(msg)
+    serial_lock_release(flags)
+}
+
+view act serial_putc(ch: u8) -> void {
+    let flags: u64 = serial_lock_acquire()
+    serial_putc_raw(ch)
+    // Console mirror per char (T54-shell): syscall writes go
+    // through here, so shell I/O reaches the display too.
+    if fb_usable() {
+        fb_putc(ch)
+    } else {
+        con_putc(ch)
+    }
+    serial_lock_release(flags)
+}
+
+// VGA text console mirror (fallback when no usable FB, e.g.
+// VirtualBox VMSVGA): rows 8..23 of the 80x25 text buffer with
+// scroll-up. Serial output remains the primary console.
+mut g_con_row: u64 = 8 as u64
+mut g_con_col: u64 = 0 as u64
+
+act con_scroll() -> void {
+    let vga: @u16 = 0xB8000 as @u16
+    mut r: u64 = 8 as u64
+    loop r < (23 as u64) {
+        mut c: u64 = 0 as u64
+        loop c < (80 as u64) {
+            volatile_write(vga + (r * (80 as u64)) + c, volatile_read(vga + ((r + (1 as u64)) * (80 as u64)) + c))
+            c += 1
+        }
+        r += 1
+    }
+    mut c2: u64 = 0 as u64
+    loop c2 < (80 as u64) {
+        volatile_write(vga + (23 as u64) * (80 as u64) + c2, 0x0720 as u16)
+        c2 += 1
+    }
+}
+
+act con_putc(c: u8) -> void {
+    let vga: @u16 = 0xB8000 as @u16
+    if c == (13 as u8) {
+        g_con_col = 0 as u64
+    } else if c == (10 as u8) {
+        g_con_col = 0 as u64
+        g_con_row += 1
+        if g_con_row >= (24 as u64) {
+            con_scroll()
+            g_con_row = 23 as u64
+        }
+    } else if c >= (32 as u8) and c < (127 as u8) {
+        volatile_write(vga + (g_con_row * (80 as u64)) + g_con_col, (c as u16) | ((0x07 as u16) << 8))
+        g_con_col += 1
+        if g_con_col >= (80 as u64) {
+            g_con_col = 0 as u64
+            g_con_row += 1
+            if g_con_row >= (24 as u64) {
+                con_scroll()
+                g_con_row = 23 as u64
+            }
+        }
+    }
+}
+
+act con_write(msg: string) -> void {
+    mut i: i32 = 0
+    loop msg[i] != (0 as u8) {
+        con_putc(msg[i])
+        i += 1
+    }
+}
+
+view act serial_write(msg: string) -> void {
+    let flags: u64 = serial_lock_acquire()
+    serial_write_raw(msg)
+    serial_lock_release(flags)
+    // Console mirror (T54-shell): keep the display in step with
+    // serial_write output so the VM window shows shell I/O.
+    // Uses the framebuffer when it is really established
+    // (fb_usable), else the VGA text buffer (VirtualBox VMSVGA
+    // ignores Bochs DISPI mode sets, so FB writes never show).
+    if fb_usable() {
+        fb_write(msg)
+    } else {
+        con_write(msg)
+    }
+}
+
+// --- Structured logging (allocation-free, one lock per line) --------------------
+
+// Rate limiting (T76/gap 13.5): klog_dec/klog_hex64 only, at most
+// 200 lines/sec once the scheduler clock is past tick 1000 (the
+// first ~10 s of boot bursts — calibration, PCI enum — are
+// exempt); excess lines are dropped and counted
+// (serial_log_dropped). serial_write is never limited.
+mut g_log_sec_tick: u64 = 0 as u64
+mut g_log_sec_count: u64 = 0 as u64
+mut g_log_dropped: u64 = 0 as u64
+
+view act serial_log_dropped() -> u64 {
+    return g_log_dropped
+}
+
+act log_allowed() -> bool {
+    let now: u64 = sched_tick0()
+    if now < (1000 as u64) {
+        return true
+    }
+    if now >= g_log_sec_tick + (100 as u64) {
+        g_log_sec_tick = now
+        g_log_sec_count = 0 as u64
+    }
+    g_log_sec_count += 1
+    if g_log_sec_count > (200 as u64) {
+        g_log_dropped += 1
+        return false
+    }
+    return true
+}
+
+act klog_hex64_raw(tag: string, v: u64) -> void {
+    serial_write_raw(tag)
+    serial_write_raw("0x")
+    mut shift: i32 = 60
+    loop shift >= 0 {
+        let d: u8 = ((v >> (shift as u64)) & (0xF as u64)) as u8
+        if d < (10 as u8) {
+            serial_putc_raw(d + (48 as u8))
+        } else {
+            serial_putc_raw(d + (87 as u8))
+        }
+        shift -= 4
+    }
+    serial_write_raw("\r\n")
+}
+
+view act klog_hex64(tag: string, v: u64) -> void {
+    if log_allowed() == false {
+        return
+    }
+    let flags: u64 = serial_lock_acquire()
+    klog_hex64_raw(tag, v)
+    serial_lock_release(flags)
+}
+
+act klog_dec_raw(tag: string, v: u64) -> void {
+    serial_write_raw(tag)
+    if v == (0 as u64) {
+        serial_putc_raw(48 as u8)
+        serial_write_raw("\r\n")
+        return
+    }
+    mut buf: [20]u8
+    mut n: i32 = 0
+    mut x: u64 = v
+    loop x > (0 as u64) {
+        buf[n] = ((x % (10 as u64)) as u8) + (48 as u8)
+        n += 1
+        x = x / (10 as u64)
+    }
+    loop n > 0 {
+        n -= 1
+        serial_putc_raw(buf[n])
+    }
+    serial_write_raw("\r\n")
+}
+
+view act klog_dec(tag: string, v: u64) -> void {
+    if log_allowed() == false {
+        return
+    }
+    let flags: u64 = serial_lock_acquire()
+    klog_dec_raw(tag, v)
+    serial_lock_release(flags)
+}

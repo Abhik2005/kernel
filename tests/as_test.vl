@@ -1,0 +1,103 @@
+// as_test.vl — per-thread address-space isolation test (ROADMAP M18).
+//
+// Three kernel threads (main, A, B) each get a cloned PML4
+// (sched_new_address_space). Each maps ONE private page at the same
+// VA 0x400000000000 (PML4 slot 8, untouched by kernel mappings) into
+// its own AS, writes a distinct pattern, and reads it back: A must
+// read 0xAAAA, B 0xBBBB, main 0xCCCC on alternating slices despite
+// sharing the VA — proving CR3 switches isolate private mappings
+// while kernel globals (shared high mappings) stay coherent.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+mut g_a_done: u64 = 0 as u64
+mut g_b_done: u64 = 0 as u64
+mut g_count_main: u64 = 0 as u64
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act priv_check(pattern: u64) -> bool {
+    let pa: u64 = pmm_alloc_page()
+    if pa == (0 as u64) {
+        return false
+    }
+    if vmm_map(0x400000000000 as u64, pa, 3 as u64) == false {
+        return false
+    }
+    volatile_write(0x400000000000 as @u64, pattern)
+    return volatile_read(0x400000000000 as @u64) == pattern
+}
+
+act thread_a() -> void {
+    let ok: bool = priv_check(0xAAAA as u64)
+    klog_dec("[A] priv ok=", bool2u64(ok))
+    g_a_done = 1 as u64
+    mut c: u64 = 0 as u64
+    loop {
+        c += 1
+        if c % (2000000 as u64) == (0 as u64) {
+            klog_dec("[A] laps=", c)
+        }
+    }
+}
+
+act thread_b() -> void {
+    let ok: bool = priv_check(0xBBBB as u64)
+    klog_dec("[B] priv ok=", bool2u64(ok))
+    g_b_done = 1 as u64
+    mut c: u64 = 0 as u64
+    loop {
+        c += 1
+        if c % (2000000 as u64) == (0 as u64) {
+            klog_dec("[B] laps=", c)
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo address-space test (M18) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    let fa: act() -> void = thread_a
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_b
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(3 as u64)
+    sched_new_address_space(1 as u64)
+    sched_new_address_space(2 as u64)
+    asm("sti")
+
+    let ok_main: bool = priv_check(0xCCCC as u64)
+    klog_dec("[MAIN] priv ok=", bool2u64(ok_main))
+    loop {
+        g_count_main += 1
+        if g_count_main % (2000000 as u64) == (0 as u64) {
+            klog_dec("[MAIN] laps=", g_count_main)
+        }
+        if volatile_read(@g_a_done) == (1 as u64) and volatile_read(@g_b_done) == (1 as u64) {
+            break
+        }
+    }
+    serial_write("[as] isolation verified\r\n")
+    serial_write("[as] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

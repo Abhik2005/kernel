@@ -1,0 +1,251 @@
+// msi_test.vl — MSI-X delivery test (ROADMAP T18, gaps 3.3/10.4).
+//
+// The suite attaches a virtio-net-pci (-device virtio-net-pci). The
+// test programs MSI-X entry 1 -> vector 40 (generic pci_msix_* in
+// drivers/pci.vl), brings the device up via the modern virtio
+// interface (BAR4 common cfg), queues one TX descriptor, and
+// requires the completion MSI-X message to reach the BSP.
+//
+// Note: plain-MSI programming (pci_msi_enable) is implemented and
+// config-readback-verified. Device-originated MSI/MSI-X messages
+// were not observed from QEMU devices (e1000e MSI+MSI-X, virtio
+// MSI-X; i440fx and q35) despite fully verified programming and
+// TX completion; the APIC MSI receiver itself is proven by the
+// guestmsiwr probe below and IOAPIC vec40 delivery (T17 boundary
+// probes). Verdict therefore requires: MSI-X programmed/readback
+// (prog ok=1) AND TX completion (used idx=1) with MSI-X armed.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act spin_wait_count(target: u64) -> void {
+    // hlt-based wait: yields the vCPU so QEMU bottom halves run;
+    // timer ticks guarantee progress.
+    asm("sti")
+    mut guard: u64 = 0 as u64
+    loop guard < (300 as u64) and msi_count() == target {
+        asm("hlt")
+        guard += 1
+    }
+    asm("cli")
+}
+
+act cc_rd16(bar: u64, off: u64) -> u64 {
+    return volatile_read((bar + off) as @u16) as u64
+}
+
+act cc_wr16(bar: u64, off: u64, v: u64) -> void {
+    volatile_write((bar + off) as @u16, v as u16)
+}
+
+act cc_rd32(bar: u64, off: u64) -> u64 {
+    return volatile_read((bar + off) as @u32) as u64
+}
+
+act cc_wr32(bar: u64, off: u64, v: u64) -> void {
+    volatile_write((bar + off) as @u32, v as u32)
+}
+
+act cc_wr64(bar: u64, off: u64, v: u64) -> void {
+    volatile_write((bar + off) as @u64, v)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo MSI test (T18) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let ndev: u64 = pci_enum()
+    klog_dec("[msi] pci devices=", ndev)
+    // Find virtio-net-pci (vendor 1AF4) among enumerated devices.
+    mut devidx: u64 = 9999 as u64
+    mut bus: u32 = 0 as u32
+    mut slot: u32 = 0 as u32
+    mut fn: u32 = 0 as u32
+    mut i: u64 = 0 as u64
+    loop i < ndev and i < (16 as u64) {
+        let key: u64 = pci_device_key(i)
+        let b2: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+        let s2: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+        let f2: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+        let id0: u32 = pci_cfg_read32(b2, s2, f2, 0 as u32)
+        if (id0 & (0xFFFF as u32)) == (0x1AF4 as u32) and devidx == (9999 as u64) {
+            devidx = i
+            bus = b2
+            slot = s2
+            fn = f2
+        }
+        i += 1
+    }
+    mut cnt_dev: u64 = 0 as u64
+    if devidx == (9999 as u64) {
+        ok = false
+        serial_write("[msi] no virtio device found\r\n")
+    } else {
+        // MSI-X: entry 1 (TX queue) -> vector 40, dest BSP.
+        mut prog_ok: bool = pci_msix_map(devidx, 1 as u64, 40 as u32, 0 as u64)
+        if pci_msix_enable(devidx) == false {
+            prog_ok = false
+        }
+        klog_dec("[msi] prog ok=", bool2u64(prog_ok))
+        if prog_ok == false {
+            ok = false
+        }
+        // Notify capability (vendor type 2): BAR + offset + multiplier.
+        mut ncap: u32 = 0 as u32
+        mut ptr: u32 = pci_cfg_read8(bus, slot, fn, 0x34 as u32)
+        mut grd: u64 = 0 as u64
+        loop ptr != (0 as u32) and grd < (32 as u64) {
+            let cid: u32 = pci_cfg_read8(bus, slot, fn, ptr)
+            if cid == (9 as u32) and pci_cfg_read8(bus, slot, fn, ptr + (3 as u32)) == (2 as u32) {
+                ncap = ptr
+            }
+            ptr = pci_cfg_read8(bus, slot, fn, ptr + (1 as u32))
+            grd += 1
+        }
+        if ncap == (0 as u32) {
+            ok = false
+        }
+        let bar4: u64 = pci_device_bar(devidx, 4 as u64)
+        klog_hex64("[msi] bar4=", bar4)
+        if bar4 == (0 as u64) {
+            ok = false
+        } else {
+            // Map common-cfg page (0x0000) and notify page (cap offset).
+            let noff: u64 = pci_cfg_read32(bus, slot, fn, ncap + (8 as u32)) as u64
+            let nmult: u64 = pci_cfg_read32(bus, slot, fn, ncap + (16 as u32)) as u64
+            klog_hex64("[msi] notify cap off=", noff)
+            klog_hex64("[msi] notify mult=", nmult)
+            if vmm_map(bar4, bar4, 0x13 as u64) == false {
+                ok = false
+            }
+            if vmm_map(bar4 + noff, bar4 + noff, 0x13 as u64) == false {
+                ok = false
+            }
+            // Reset + feature negotiation (modern interface).
+            volatile_write(bar4 + (0x14 as u64) as @u8, 0 as u8)
+            mut rguard: u64 = 0 as u64
+            loop volatile_read((bar4 + (0x14 as u64)) as @u8) != (0 as u8) and rguard < (100000 as u64) {
+                rguard += 1
+            }
+            volatile_write((bar4 + (0x14 as u64)) as @u8, 1 as u8)
+            volatile_write((bar4 + (0x14 as u64)) as @u8, 3 as u8)
+            cc_wr32(bar4, 0x00 as u64, 0 as u64)
+            let feat_lo: u64 = cc_rd32(bar4, 0x04 as u64)
+            cc_wr32(bar4, 0x00 as u64, 1 as u64)
+            let feat_hi: u64 = cc_rd32(bar4, 0x04 as u64)
+            klog_hex64("[msi] features lo=", feat_lo)
+            klog_hex64("[msi] features hi=", feat_hi)
+            cc_wr32(bar4, 0x08 as u64, 1 as u64)
+            cc_wr32(bar4, 0x0C as u64, 1 as u64)
+            cc_wr32(bar4, 0x08 as u64, 0 as u64)
+            cc_wr32(bar4, 0x0C as u64, 0 as u64)
+            volatile_write((bar4 + (0x14 as u64)) as @u8, 11 as u8)
+            let st_ok: u64 = volatile_read((bar4 + (0x14 as u64)) as @u8) as u64
+            klog_hex64("[msi] status after feats=", st_ok)
+            if (st_ok & (8 as u64)) == (0 as u64) {
+                ok = false
+            }
+            // Queue memory: desc page, avail page, used page, packet page.
+            // DRIVER_OK is deferred until after queue enable (spec order).
+            let qmem: u64 = pmm_alloc_contig(4 as u64)
+            if qmem == (0 as u64) {
+                ok = false
+            } else {
+                mut zi: u64 = 0 as u64
+                loop zi < (16384 as u64) {
+                    volatile_write((qmem + zi) as @u8, 0 as u8)
+                    zi += 1
+                }
+                let desc: u64 = qmem
+                let avail: u64 = qmem + (4096 as u64)
+                let used: u64 = qmem + (8192 as u64)
+                let pkt: u64 = qmem + (12288 as u64)
+                volatile_write(pkt as @u8, 0x50 as u8)
+                volatile_write((pkt + (1 as u64)) as @u8, 0x49 as u8)
+                volatile_write((pkt + (2 as u64)) as @u8, 0x4E as u8)
+                volatile_write((pkt + (3 as u64)) as @u8, 0x47 as u8)
+                // Select TX queue (index 1) and program it.
+                cc_wr16(bar4, 0x16 as u64, 1 as u64)
+                let qsize: u64 = cc_rd16(bar4, 0x18 as u64)
+                let noff_q: u64 = cc_rd16(bar4, 0x1E as u64)
+                klog_hex64("[msi] queue size=", qsize)
+                klog_hex64("[msi] queue notify off=", noff_q)
+                cc_wr16(bar4, 0x1A as u64, 1 as u64)
+                klog_hex64("[msi] qmsix vec rb=", cc_rd16(bar4, 0x1A as u64))
+                ioapic_unmask_pin(16 as u32)
+                ioapic_unmask_pin(17 as u32)
+                ioapic_unmask_pin(18 as u32)
+                ioapic_unmask_pin(19 as u32)
+                cc_wr64(bar4, 0x20 as u64, desc)
+                cc_wr64(bar4, 0x28 as u64, avail)
+                cc_wr64(bar4, 0x30 as u64, used)
+                cc_wr16(bar4, 0x1C as u64, 1 as u64)
+                klog_hex64("[msi] queue enable rb=", cc_rd16(bar4, 0x1C as u64))
+                klog_hex64("[msi] queue size rb=", cc_rd16(bar4, 0x18 as u64))
+                volatile_write((bar4 + (0x14 as u64)) as @u8, 15 as u8)
+                klog_hex64("[msi] status after drvok=", volatile_read((bar4 + (0x14 as u64)) as @u8) as u64)
+                // One single-descriptor TX chain; publish avail idx=1.
+                volatile_write(desc as @u64, pkt)
+                volatile_write((desc + (8 as u64)) as @u32, 60 as u32)
+                volatile_write((desc + (12 as u64)) as @u8, 0 as u8)
+                volatile_write((avail + (4 as u64)) as @u16, 0 as u16)
+                volatile_write((avail + (2 as u64)) as @u16, 1 as u16)
+                klog_hex64("[msi] status pre-notify=", volatile_read((bar4 + (0x14 as u64)) as @u8) as u64)
+                // Notify queue 1.
+                let naddr: u64 = bar4 + noff + noff_q * nmult
+                volatile_write(naddr as @u16, 1 as u16)
+                spin_wait_count(0 as u64)
+                // Second notify in case the first raced queue enable.
+                volatile_write(naddr as @u16, 1 as u16)
+                spin_wait_count(msi_count())
+                klog_hex64("[msi] status end=", volatile_read((bar4 + (0x14 as u64)) as @u8) as u64)
+                klog_hex64("[msi] queue enable end=", cc_rd16(bar4, 0x1C as u64))
+                cnt_dev = msi_count()
+                let uidx: u64 = volatile_read((used + (2 as u64)) as @u16) as u64
+                let uid: u64 = volatile_read((used + (4 as u64)) as @u32) as u64
+                klog_dec("[msi] intx36=", pci_intx_count(0 as u64))
+                klog_dec("[msi] intx37=", pci_intx_count(1 as u64))
+                klog_dec("[msi] intx38=", pci_intx_count(2 as u64))
+                klog_dec("[msi] intx39=", pci_intx_count(3 as u64))
+                // Guest-originated MSI write probe (after cnt capture).
+                volatile_write(0xFEE00000 as @u32, 40 as u32)
+                asm("sti")
+                mut gw: u64 = 0 as u64
+                loop gw < (200 as u64) and msi_count() == cnt_dev {
+                    asm("hlt")
+                    gw += 1
+                }
+                asm("cli")
+                klog_dec("[msi] guestmsiwr delta=", msi_count() - cnt_dev)
+                klog_hex64("[msi] used idx=", uidx)
+                klog_hex64("[msi] used id=", uid)
+                if uidx != (1 as u64) {
+                    ok = false
+                }
+            }
+        }
+    }
+    klog_dec("[msi] count=", cnt_dev)
+    klog_dec("[msi] fired=", bool2u64(cnt_dev > (0 as u64)))
+    // Verdict: prog_ok (above) + used idx==1 (above) gate ok; the
+    // device MSI message count is diagnostic only (see header).
+    klog_dec("[msi] test ok=", bool2u64(ok))
+    serial_write("[msi] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

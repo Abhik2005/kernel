@@ -1,0 +1,27 @@
+// user_spawn.vl — spawn syscall user program (ROADMAP T54).
+//
+// From ring 3: spawn USER_B.ELF by name, waitpid-collect its
+// exit status (21); spawn USER_A.ELF (12) proving slot reuse;
+// spawn a missing name -> -1 with errno ENOENT. Exits 130
+// (131..134 per failing check).
+use "userlib.vl"
+
+act _start() -> void {
+    mut stbuf: [1]u64
+    let pid1: u64 = sys_spawn("USER_B.ELF", 10 as u64)
+    check(pid1 != ((0 as u64) - (1 as u64)), 131 as u64)
+    let w1: u64 = sys_waitpid(pid1, @stbuf[0], 0 as u64)
+    check(w1 == pid1, 132 as u64)
+    check((stbuf[0] >> (8 as u64)) == (21 as u64), 132 as u64)
+    user_puts("user_spawn B ok\n")
+    let pid2: u64 = sys_spawn("USER_A.ELF", 10 as u64)
+    check(pid2 != ((0 as u64) - (1 as u64)), 133 as u64)
+    let w2: u64 = sys_waitpid(pid2, @stbuf[0], 0 as u64)
+    check(w2 == pid2 and (stbuf[0] >> (8 as u64)) == (12 as u64), 133 as u64)
+    user_puts("user_spawn A ok\n")
+    let bad: u64 = sys_spawn("NOPE.ELF", 9 as u64)
+    check(bad == ((0 as u64) - (1 as u64)), 134 as u64)
+    check(sys_errno() == (2 as u64), 134 as u64)
+    user_puts("user_spawn ok\n")
+    sys_exit(130 as u64)
+}

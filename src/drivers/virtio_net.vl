@@ -1,0 +1,350 @@
+// virtio_net.vl — virtio-net-pci (modern) NIC driver (ROADMAP T48).
+//
+// Polling driver over the modern common configuration (same
+// transport as virtio_blk.vl): queue 0 = RX, queue 1 = TX.
+// RX pre-fills every descriptor with a 2048-byte buffer and
+// refills consumed descriptors on poll; TX is a 2-descriptor
+// chain (10-byte virtio_net_hdr + frame) completed by used-idx
+// polling. Exposes the nic_* API consumed by net/net.vl. (The
+// e1000 driver in e1000.vl initializes and links but its TX
+// path does not complete on this QEMU build — TDH never
+// advances despite correct descriptors — so networking rides
+// virtio-net; see tasks.md T48.)
+use "serial.vl"
+use "pci.vl"
+use "../mm/pmm.vl"
+
+mut g_vn_common: u64 = 0 as u64
+mut g_vn_notify: u64 = 0 as u64
+mut g_vn_devcfg: u64 = 0 as u64
+mut g_vn_mult: u64 = 0 as u64
+mut g_vn_mac: u64 = 0 as u64
+mut g_vn_ok: bool = false
+mut g_vn_rxdesc: u64 = 0 as u64
+mut g_vn_rxavail: u64 = 0 as u64
+mut g_vn_rxused: u64 = 0 as u64
+mut g_vn_rxbufs: u64 = 0 as u64
+mut g_vn_rxqsize: u64 = 0 as u64
+mut g_vn_txdesc: u64 = 0 as u64
+mut g_vn_txavail: u64 = 0 as u64
+mut g_vn_txused: u64 = 0 as u64
+mut g_vn_txhdr: u64 = 0 as u64
+mut g_vn_txqsize: u64 = 0 as u64
+mut g_vn_rx_avail_idx: u64 = 0 as u64
+mut g_vn_rx_used_idx: u64 = 0 as u64
+mut g_vn_tx_avail_idx: u64 = 0 as u64
+mut g_vn_tx_used_idx: u64 = 0 as u64
+mut g_vn_rx_off: u64 = 0 as u64
+mut g_vn_tx_off: u64 = 0 as u64
+mut g_vn_tx_frames: u64 = 0 as u64
+mut g_vn_rx_frames: u64 = 0 as u64
+
+view act nic_present() -> bool {
+    return g_vn_ok
+}
+
+view act nic_mac() -> u64 {
+    return g_vn_mac
+}
+
+view act nic_link_up() -> bool {
+    return g_vn_ok
+}
+
+view act nic_tx_frames() -> u64 {
+    return g_vn_tx_frames
+}
+
+view act nic_rx_frames() -> u64 {
+    return g_vn_rx_frames
+}
+
+act vn_w16(off: u64, v: u16) -> void {
+    volatile_write((g_vn_common + off) as @u16, v)
+}
+
+act vn_r16(off: u64) -> u16 {
+    return volatile_read((g_vn_common + off) as @u16)
+}
+
+act vn_w32(off: u64, v: u32) -> void {
+    volatile_write((g_vn_common + off) as @u32, v)
+}
+
+act vn_r32(off: u64) -> u32 {
+    return volatile_read((g_vn_common + off) as @u32)
+}
+
+act vn_status_or(bit: u8) -> void {
+    let cur: u8 = volatile_read((g_vn_common + (20 as u64)) as @u8)
+    volatile_write((g_vn_common + (20 as u64)) as @u8, cur | bit)
+}
+
+act vn_zero_page(pa: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (4096 as u64) {
+        volatile_write((pa + i) as @u8, 0 as u8)
+        i += 1
+    }
+}
+
+act vn_fence() -> void {
+    asm("mfence" ::: "memory")
+}
+
+act vn_desc(descbase: u64, i: u64, addr: u64, len: u32, flags: u16, next: u16) -> void {
+    let d: u64 = descbase + i * (16 as u64)
+    volatile_write(d as @u64, addr)
+    volatile_write((d + (8 as u64)) as @u32, len)
+    volatile_write((d + (12 as u64)) as @u16, flags)
+    volatile_write((d + (14 as u64)) as @u16, next)
+}
+
+// Program queue q's desc/avail/used addresses and enable it.
+// Returns the queue size (0 on failure).
+act vn_setup_queue(q: u64, desc: u64, avail: u64, used: u64) -> u64 {
+    vn_w16(22 as u64, q as u16)
+    let qsize: u64 = vn_r16(24 as u64) as u64
+    if qsize == (0 as u64) or qsize > (1024 as u64) {
+        return 0 as u64
+    }
+    volatile_write((g_vn_common + (32 as u64)) as @u64, desc)
+    volatile_write((g_vn_common + (40 as u64)) as @u64, avail)
+    volatile_write((g_vn_common + (48 as u64)) as @u64, used)
+    vn_w16(28 as u64, 1 as u16)
+    if q == (0 as u64) {
+        g_vn_rx_off = vn_r16(30 as u64) as u64
+    } else {
+        g_vn_tx_off = vn_r16(30 as u64) as u64
+    }
+    return qsize
+}
+
+act vn_notify(q: u64) -> void {
+    mut off: u64 = g_vn_rx_off
+    if q == (1 as u64) {
+        off = g_vn_tx_off
+    }
+    volatile_write((g_vn_notify + off * g_vn_mult) as @u16, q as u16)
+}
+
+view act nic_init() -> bool {
+    if pci_device_count() == (0 as u64) {
+        pci_enum()
+    }
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    mut f_bus: u32 = 0 as u32
+    mut f_slot: u32 = 0 as u32
+    mut f_fn: u32 = 0 as u32
+    mut f_idx: u64 = 0 as u64
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            if (id32 & (65535 as u32)) == (0x1AF4 as u32) and ((id32 >> (16 as u32)) == (0x1041 as u32) or (id32 >> (16 as u32)) == (0x1000 as u32)) {
+                f_bus = bus
+                f_slot = slot
+                f_fn = fn
+                f_idx = idx
+                found = true
+            }
+        }
+        idx += 1
+    }
+    if found == false {
+        serial_write("[vnet] virtio-net-pci not found\r\n")
+        return false
+    }
+    let cmd: u32 = pci_cfg_read16(f_bus, f_slot, f_fn, (4 as u32)) as u32
+    pci_cfg_write16(f_bus, f_slot, f_fn, (4 as u32), (cmd | (6 as u32)) as u16)
+    mut coff: u64 = (pci_cfg_read32(f_bus, f_slot, f_fn, (0x34 as u32)) & (255 as u32)) as u64
+    mut guard: u64 = 0 as u64
+    loop coff != (0 as u64) and guard < (16 as u64) {
+        let coff32: u32 = coff as u32
+        let cap0: u32 = pci_cfg_read32(f_bus, f_slot, f_fn, coff32)
+        if (cap0 & (255 as u32)) == (9 as u32) {
+            let ctype: u64 = ((cap0 >> (24 as u32)) & (255 as u32)) as u64
+            let cbar: u64 = (pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (4 as u32)) & (255 as u32)) as u64
+            let coff2: u64 = pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (8 as u32)) as u64
+            let base: u64 = pci_device_bar(f_idx, cbar)
+            if base != (0 as u64) {
+                if ctype == (1 as u64) {
+                    g_vn_common = base + coff2
+                } else if ctype == (2 as u64) {
+                    g_vn_notify = base + coff2
+                    g_vn_mult = pci_cfg_read32(f_bus, f_slot, f_fn, coff32 + (16 as u32)) as u64
+                } else if ctype == (4 as u64) {
+                    g_vn_devcfg = base + coff2
+                }
+            }
+        }
+        coff = ((cap0 >> (8 as u32)) & (255 as u32)) as u64
+        guard += 1
+    }
+    if g_vn_common == (0 as u64) or g_vn_notify == (0 as u64) or g_vn_devcfg == (0 as u64) {
+        serial_write("[vnet] virtio caps incomplete\r\n")
+        return false
+    }
+    volatile_write((g_vn_common + (20 as u64)) as @u8, 0 as u8)
+    mut rg: u64 = 0 as u64
+    loop rg < (1000000 as u64) and volatile_read((g_vn_common + (20 as u64)) as @u8) != (0 as u8) {
+        rg += 1
+    }
+    vn_status_or(1 as u8)
+    vn_status_or(2 as u8)
+    vn_w32(0 as u64, 0 as u32)
+    vn_w32(8 as u64, 0 as u32)
+    vn_w32(12 as u64, 0 as u32)
+    vn_w32(8 as u64, 1 as u32)
+    vn_w32(12 as u64, 1 as u32)
+    vn_status_or(8 as u8)
+    let st: u8 = volatile_read((g_vn_common + (20 as u64)) as @u8)
+    if (st & (8 as u8)) == (0 as u8) {
+        serial_write("[vnet] FEATURES_OK rejected\r\n")
+        return false
+    }
+    // MAC from device config (first 6 bytes).
+    mut mac: u64 = 0 as u64
+    mut mi: u64 = 0 as u64
+    loop mi < (6 as u64) {
+        mac = mac | ((volatile_read((g_vn_devcfg + mi) as @u8) as u64) << (mi * (8 as u64)))
+        mi += 1
+    }
+    g_vn_mac = mac
+    // RX queue 0: desc page + avail + used + 128 pages of buffers
+    // (256 * 2048; truncated to the advertised queue size below).
+    g_vn_rxdesc = pmm_alloc_contig(1 as u64)
+    g_vn_rxavail = pmm_alloc_contig(1 as u64)
+    g_vn_rxused = pmm_alloc_contig(1 as u64)
+    g_vn_rxbufs = pmm_alloc_contig(128 as u64)
+    g_vn_txdesc = pmm_alloc_contig(1 as u64)
+    g_vn_txavail = pmm_alloc_contig(1 as u64)
+    g_vn_txused = pmm_alloc_contig(1 as u64)
+    g_vn_txhdr = pmm_alloc_contig(1 as u64)
+    if g_vn_rxdesc == (0 as u64) or g_vn_rxavail == (0 as u64) or g_vn_rxused == (0 as u64) or g_vn_rxbufs == (0 as u64) or g_vn_txdesc == (0 as u64) or g_vn_txavail == (0 as u64) or g_vn_txused == (0 as u64) or g_vn_txhdr == (0 as u64) {
+        serial_write("[vnet] queue allocation failed\r\n")
+        return false
+    }
+    vn_zero_page(g_vn_rxdesc)
+    vn_zero_page(g_vn_rxavail)
+    vn_zero_page(g_vn_rxused)
+    vn_zero_page(g_vn_txdesc)
+    vn_zero_page(g_vn_txavail)
+    vn_zero_page(g_vn_txused)
+    vn_zero_page(g_vn_txhdr)
+    g_vn_rxqsize = vn_setup_queue(0 as u64, g_vn_rxdesc, g_vn_rxavail, g_vn_rxused)
+    g_vn_txqsize = vn_setup_queue(1 as u64, g_vn_txdesc, g_vn_txavail, g_vn_txused)
+    if g_vn_rxqsize == (0 as u64) or g_vn_txqsize == (0 as u64) {
+        serial_write("[vnet] queue setup failed\r\n")
+        return false
+    }
+    if g_vn_rxqsize > (256 as u64) {
+        g_vn_rxqsize = 256 as u64
+    }
+    // Prefill RX descriptors + avail ring with every buffer.
+    mut ri: u64 = 0 as u64
+    loop ri < g_vn_rxqsize {
+        vn_desc(g_vn_rxdesc, ri, g_vn_rxbufs + ri * (2048 as u64), 2048 as u32, 2 as u16, 0 as u16)
+        volatile_write((g_vn_rxavail + (4 as u64) + ri * (2 as u64)) as @u16, ri as u16)
+        ri += 1
+    }
+    g_vn_rx_avail_idx = g_vn_rxqsize
+    volatile_write((g_vn_rxavail + (2 as u64)) as @u16, g_vn_rx_avail_idx as u16)
+    vn_fence()
+    vn_notify(0 as u64)
+    vn_status_or(4 as u8)
+    g_vn_ok = true
+    klog_hex64("[vnet] mac=", mac)
+    klog_dec("[vnet] rxq size=", g_vn_rxqsize)
+    klog_dec("[vnet] txq size=", g_vn_txqsize)
+    serial_write("[vnet] ready\r\n")
+    return true
+}
+
+view act nic_send(frame: u64, len: u64) -> bool {
+    if g_vn_ok == false or len == (0 as u64) or len > (2048 as u64) {
+        return false
+    }
+    // Single-descriptor TX: 12-byte header (QEMU's transitional
+    // virtio-net consumes a 12-byte MRG_RXBUF-style header —
+    // empirically it dropped the first 2 frame bytes with a
+    // 10-byte header) followed by the frame in one buffer.
+    let slot: u64 = g_vn_tx_avail_idx % g_vn_txqsize
+    mut zi: u64 = 0 as u64
+    loop zi < (12 as u64) {
+        volatile_write((g_vn_txhdr + zi) as @u8, 0 as u8)
+        zi += 1
+    }
+    mut ci: u64 = 0 as u64
+    loop ci < len {
+        volatile_write((g_vn_txhdr + (12 as u64) + ci) as @u8, volatile_read((frame + ci) as @u8))
+        ci += 1
+    }
+    vn_desc(g_vn_txdesc, slot, g_vn_txhdr, (12 as u64 + len) as u32, 0 as u16, 0 as u16)
+    volatile_write((g_vn_txavail + (4 as u64) + slot * (2 as u64)) as @u16, slot as u16)
+    g_vn_tx_avail_idx += 1
+    volatile_write((g_vn_txavail + (2 as u64)) as @u16, g_vn_tx_avail_idx as u16)
+    vn_fence()
+    vn_notify(1 as u64)
+    let want: u64 = g_vn_tx_avail_idx & (65535 as u64)
+    mut guard: u64 = 0 as u64
+    mut seen: u64 = volatile_read((g_vn_txused + (2 as u64)) as @u16) as u64
+    loop guard < (20000000 as u64) and seen != want {
+        seen = volatile_read((g_vn_txused + (2 as u64)) as @u16) as u64
+        guard += 1
+    }
+    g_vn_tx_used_idx = seen
+    if guard >= (20000000 as u64) {
+        serial_write("[vnet] tx timeout\r\n")
+        return false
+    }
+    g_vn_tx_frames += 1
+    return true
+}
+
+view act nic_rx_poll(dst: u64, max: u64) -> u64 {
+    if g_vn_ok == false {
+        return 0 as u64
+    }
+    let used_idx: u64 = volatile_read((g_vn_rxused + (2 as u64)) as @u16) as u64
+    if used_idx == (g_vn_rx_used_idx & (65535 as u64)) {
+        return 0 as u64
+    }
+    let slot: u64 = g_vn_rx_used_idx % g_vn_rxqsize
+    let ent: u64 = g_vn_rxused + (4 as u64) + slot * (8 as u64)
+    let ulen: u64 = volatile_read((ent + (4 as u64)) as @u32) as u64
+    if ulen <= (12 as u64) or ulen > (2048 as u64) {
+        // Skip malformed/short entry but still recycle the buffer.
+        volatile_write((g_vn_rxavail + (4 as u64) + (g_vn_rx_avail_idx % g_vn_rxqsize) * (2 as u64)) as @u16, slot as u16)
+        g_vn_rx_avail_idx += 1
+        volatile_write((g_vn_rxavail + (2 as u64)) as @u16, g_vn_rx_avail_idx as u16)
+        g_vn_rx_used_idx += 1
+        vn_fence()
+        vn_notify(0 as u64)
+        return 0 as u64
+    }
+    let flen: u64 = ulen - (12 as u64)
+    let src: u64 = g_vn_rxbufs + slot * (2048 as u64) + (12 as u64)
+    mut n: u64 = flen
+    if n > max {
+        n = max
+    }
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+        i += 1
+    }
+    // Recycle this descriptor into the avail ring.
+    volatile_write((g_vn_rxavail + (4 as u64) + (g_vn_rx_avail_idx % g_vn_rxqsize) * (2 as u64)) as @u16, slot as u16)
+    g_vn_rx_avail_idx += 1
+    volatile_write((g_vn_rxavail + (2 as u64)) as @u16, g_vn_rx_avail_idx as u16)
+    g_vn_rx_used_idx += 1
+    g_vn_rx_frames += 1
+    vn_fence()
+    vn_notify(0 as u64)
+    return flen
+}

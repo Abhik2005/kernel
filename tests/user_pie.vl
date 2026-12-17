@@ -1,0 +1,26 @@
+// user_pie.vl — ET_DYN/PIE acceptance user program (ROADMAP T42).
+//
+// Built -pie at base 0 (tests/user_pie.ld); the loader picks the
+// load bias, maps segments at bias+vaddr, applies
+// R_X86_64_RELATIVE relocations from PT_DYNAMIC, and enters at
+// bias+entry. g_valp (a .data.rel.ro pointer to g_val) forces a
+// RELATIVE reloc: unapplied, it would hold a near-zero offset
+// (< 0x20000000) and this program exits 101 instead of 100.
+use "userlib.vl"
+
+mut g_val: u64 = 424242 as u64
+mut g_valp: @u64 = @g_val
+mut g_msg: string = "pie string ok\n"
+
+act _start() -> void {
+    let p: @u64 = g_valp
+    let pv: u64 = p as u64
+    if pv < (0x20000000 as u64) or pv >= (0x21000000 as u64) {
+        sys_exit(101 as u64)
+    }
+    if volatile_read(p) != (424242 as u64) {
+        sys_exit(102 as u64)
+    }
+    user_puts(g_msg)
+    sys_exit(100 as u64)
+}

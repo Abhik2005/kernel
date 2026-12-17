@@ -1,0 +1,105 @@
+// prio_test.vl — scheduler priority test (ROADMAP T65).
+//
+// Two kernel spinner threads pinned to CPU 0: L (prio 0) and H
+// (prio 2). With strict priority, H monopolizes the CPU while
+// runnable; swapping priorities reverses the flow; equal
+// priorities share via round-robin. Main measures counter
+// deltas over sleep windows.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+mut g_cnt_h: u64 = 0 as u64
+mut g_cnt_l: u64 = 0 as u64
+
+act spin_h(arg: u64) -> void {
+    loop {
+        volatile_write(@g_cnt_h, volatile_read(@g_cnt_h) + (1 as u64))
+    }
+}
+
+act spin_l(arg: u64) -> void {
+    loop {
+        volatile_write(@g_cnt_l, volatile_read(@g_cnt_l) + (1 as u64))
+    }
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo priority test (T65) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(3 as u64)
+    asm("sti")
+    // Main runs at top priority so it always regains the CPU
+    // after sleep windows (strict priority would starve it).
+    sched_set_priority(0 as u64, 2 as u64)
+    let fh: act(u64) -> void = spin_h
+    let fl: act(u64) -> void = spin_l
+    let id_h: i64 = sched_create(fh as u64, 0 as u64, 0 as u64)
+    let id_l: i64 = sched_create(fl as u64, 0 as u64, 0 as u64)
+    if id_h < (0 as i64) or id_l < (0 as i64) {
+        ok = false
+    }
+    sched_set_priority(id_h as u64, 2 as u64)
+    sched_set_priority(id_l as u64, 0 as u64)
+    sched_sleep(50 as u64)
+    let h0: u64 = g_cnt_h
+    let l0: u64 = g_cnt_l
+    sched_sleep(200 as u64)
+    let dh1: u64 = g_cnt_h - h0
+    let dl1: u64 = g_cnt_l - l0
+    let phase1: bool = dh1 > (100000 as u64) and dl1 < dh1 / (20 as u64)
+    klog_dec("[prio] phase1 dh=", dh1)
+    klog_dec("[prio] phase1 dl=", dl1)
+    klog_dec("[prio] strict ok=", bool2u64(phase1))
+    if phase1 == false {
+        ok = false
+    }
+    sched_set_priority(id_h as u64, 0 as u64)
+    sched_set_priority(id_l as u64, 2 as u64)
+    sched_sleep(50 as u64)
+    let h1: u64 = g_cnt_h
+    let l1: u64 = g_cnt_l
+    sched_sleep(200 as u64)
+    let dh2: u64 = g_cnt_h - h1
+    let dl2: u64 = g_cnt_l - l1
+    let phase2: bool = dl2 > (100000 as u64) and dh2 < dl2 / (20 as u64)
+    klog_dec("[prio] phase2 dh=", dh2)
+    klog_dec("[prio] phase2 dl=", dl2)
+    klog_dec("[prio] swap ok=", bool2u64(phase2))
+    if phase2 == false {
+        ok = false
+    }
+    sched_set_priority(id_h as u64, 1 as u64)
+    sched_set_priority(id_l as u64, 1 as u64)
+    sched_sleep(50 as u64)
+    let h2: u64 = g_cnt_h
+    let l2: u64 = g_cnt_l
+    sched_sleep(200 as u64)
+    let dh3: u64 = g_cnt_h - h2
+    let dl3: u64 = g_cnt_l - l2
+    let phase3: bool = dh3 > (100000 as u64) and dl3 > (100000 as u64)
+    klog_dec("[prio] phase3 dh=", dh3)
+    klog_dec("[prio] phase3 dl=", dl3)
+    klog_dec("[prio] share ok=", bool2u64(phase3))
+    if phase3 == false {
+        ok = false
+    }
+    klog_dec("[prio] test ok=", bool2u64(ok))
+    serial_write("[prio] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,53 @@
+// exc_test.vl — exception-path test (ROADMAP T63).
+//
+// Phase A: launch USER_P.ELF, which installs a SIGTRAP handler
+// and executes int1 (#DB); delivery must run the handler
+// (exit 141) instead of the fault-kill path (status 133).
+// Phase B (harness): QEMU monitor sends an NMI; the kernel
+// logs and ignores it, ticks keep coming.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo exception test (T63) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let st: i64 = launcher_exec_wait("USER_P.ELF", "USER_P.ELF", "", 0 as u64)
+    let okdb: bool = st >= (0 as i64) and ((st as u64) >> (8 as u64)) == (141 as u64)
+    klog_dec("[exc] USER_P status=", st as u64)
+    klog_dec("[exc] db-delivered ok=", bool2u64(okdb))
+    if okdb == false {
+        ok = false
+    }
+    klog_dec("[exc] test ok=", bool2u64(ok))
+    serial_write("[exc] test halted\r\n")
+    // Stay alive (timer-driven) so the harness can inject an NMI.
+    loop {
+        sched_sleep(50 as u64)
+    }
+}

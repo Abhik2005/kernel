@@ -1,0 +1,101 @@
+// ramdisk_test.vl — RAM-disk block test (ROADMAP T68-lite).
+//
+// Boot module 0 is the initrd fixture (build/initrd.bin):
+// "VELINITRD1" followed by pattern byte (i-10)%251 at offset i.
+// Verifies sector reads against the pattern, that PMM
+// allocation churn cannot clobber the reserved module pages,
+// and a write/readback round-trip on sector 1.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/ramdisk.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ramdisk test (T68) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    mut ok: bool = ramdisk_init()
+    let buf: u64 = heap_alloc(512 as u64)
+    if buf == (0 as u64) {
+        ok = false
+    }
+    let expect_secs: u64 = boot_module_size(0 as u64) / (512 as u64)
+    if ramdisk_sectors() != expect_secs or expect_secs < (16 as u64) {
+        ok = false
+    }
+    mut rd_ok: bool = true
+    if ramdisk_read(0 as u64, buf) == false {
+        rd_ok = false
+    }
+    // "VELINITRD1" magic + pattern byte at offset 100 == 90.
+    if volatile_read(buf as @u8) != (86 as u8) or volatile_read((buf + (9 as u64)) as @u8) != (49 as u8) {
+        rd_ok = false
+    }
+    if volatile_read((buf + (100 as u64)) as @u8) != (90 as u8) {
+        rd_ok = false
+    }
+    klog_dec("[ramdisk] reads ok=", bool2u64(rd_ok))
+    if rd_ok == false {
+        ok = false
+    }
+    // Allocation churn must not clobber the reserved module.
+    mut churn: u64 = 0 as u64
+    loop churn < (200 as u64) {
+        let p: u64 = heap_alloc(4096 as u64)
+        if p != (0 as u64) {
+            volatile_write(p as @u64, 0xDEADBEEF as u64)
+            heap_free(p)
+        }
+        churn += 1
+    }
+    if ramdisk_read(0 as u64, buf) == false or volatile_read(buf as @u8) != (86 as u8) {
+        ok = false
+    }
+    klog_dec("[ramdisk] reserved ok=", bool2u64(volatile_read(buf as @u8) == (86 as u8)))
+    // Write/readback round-trip on sector 1.
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((buf + i) as @u8, 0x5A as u8)
+        i += 1
+    }
+    mut wr_ok: bool = ramdisk_write(1 as u64, buf)
+    mut j: u64 = 0 as u64
+    loop j < (512 as u64) {
+        volatile_write((buf + j) as @u8, 0 as u8)
+        j += 1
+    }
+    if ramdisk_read(1 as u64, buf) == false {
+        wr_ok = false
+    }
+    mut k: u64 = 0 as u64
+    loop k < (512 as u64) {
+        if volatile_read((buf + k) as @u8) != (0x5A as u8) {
+            wr_ok = false
+        }
+        k += 1
+    }
+    if ramdisk_write(expect_secs, buf) {
+        wr_ok = false
+    }
+    klog_dec("[ramdisk] write ok=", bool2u64(wr_ok))
+    if wr_ok == false {
+        ok = false
+    }
+    klog_dec("[ramdisk] test ok=", bool2u64(ok))
+    serial_write("[ramdisk] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

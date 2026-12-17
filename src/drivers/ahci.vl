@@ -1,0 +1,268 @@
+// ahci.vl — AHCI (SATA HBA) polling driver (ROADMAP T54-plan Phase 2).
+//
+// Single port (port 0), single outstanding command, no NCQ, no
+// interrupts: one 32-entry command list with one command table
+// reused per request and a 4 KiB bounce buffer (caller buffers
+// above the 4 GiB identity..higher-half VAs are copied through
+// it in <=8-sector chunks). IDENTIFY gives the sector count
+// (words 100-103, LBA48). Completion is polled on PxCI with a
+// TFES (PxIS bit 30) error check; every wait is bounded.
+use "serial.vl"
+use "pci.vl"
+use "../mm/pmm.vl"
+
+mut g_ahci_base: u64 = 0 as u64
+mut g_ahci_ok: bool = false
+mut g_ahci_sectors: u64 = 0 as u64
+mut g_ahci_clb: u64 = 0 as u64
+mut g_ahci_fis: u64 = 0 as u64
+mut g_ahci_tbl: u64 = 0 as u64
+mut g_ahci_bounce: u64 = 0 as u64
+
+view act ahci_present() -> bool {
+    return g_ahci_ok
+}
+
+view act ahci_sectors() -> u64 {
+    return g_ahci_sectors
+}
+
+act ah_rd(off: u64) -> u32 {
+    return volatile_read((g_ahci_base + off) as @u32)
+}
+
+act ah_wr(off: u64, v: u32) -> void {
+    volatile_write((g_ahci_base + off) as @u32, v)
+}
+
+act ah_port_rd(off: u64) -> u32 {
+    return volatile_read((g_ahci_base + (256 as u64) + off) as @u32)
+}
+
+act ah_port_wr(off: u64, v: u32) -> void {
+    volatile_write((g_ahci_base + (256 as u64) + off) as @u32, v)
+}
+
+act ah_zero_page(pa: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((pa + i * (8 as u64)) as @u64, 0 as u64)
+        i += 1
+    }
+}
+
+act ah_fence() -> void {
+    asm("mfence" ::: "memory")
+}
+
+// Issue one DMA command on slot 0 and poll for completion.
+// cmd is the ATA opcode (0xEC IDENTIFY, 0x25 READ DMA EXT,
+// 0x35 WRITE DMA EXT); lba/count are LBA48 (count in sectors,
+// frames are <=8 sectors here); bufphys/bytes describe the
+// single PRDT entry (bounce buffer for data commands).
+act ahci_exec(cmd: u8, lba: u64, count_sectors: u64, bufphys: u64, bytes: u64) -> bool {
+    let hdr: u64 = g_ahci_clb
+    mut i: u64 = 0 as u64
+    loop i < (32 as u64) {
+        volatile_write((hdr + i * (8 as u64)) as @u64, 0 as u64)
+        i += 1
+    }
+    let tbl: u64 = g_ahci_tbl
+    mut j: u64 = 0 as u64
+    loop j < (32 as u64) {
+        volatile_write((tbl + j * (8 as u64)) as @u64, 0 as u64)
+        j += 1
+    }
+    // Command header: CFL=5, P=0, R=1, PRDTL=1.
+    volatile_write(hdr as @u32, (5 as u32) | (256 as u32) | (65536 as u32))
+    volatile_write((hdr + (8 as u64)) as @u32, tbl as u32)
+    volatile_write((hdr + (12 as u64)) as @u32, (tbl >> (32 as u64)) as u32)
+    // Command FIS (register H2D) at table+0.
+    volatile_write(tbl as @u8, 0x27 as u8)
+    volatile_write((tbl + (1 as u64)) as @u8, 0x80 as u8)
+    volatile_write((tbl + (2 as u64)) as @u8, cmd)
+    volatile_write((tbl + (4 as u64)) as @u8, (lba & (255 as u64)) as u8)
+    volatile_write((tbl + (5 as u64)) as @u8, ((lba >> (8 as u64)) & (255 as u64)) as u8)
+    volatile_write((tbl + (6 as u64)) as @u8, ((lba >> (16 as u64)) & (255 as u64)) as u8)
+    volatile_write((tbl + (7 as u64)) as @u8, 64 as u8)
+    volatile_write((tbl + (8 as u64)) as @u8, ((lba >> (24 as u64)) & (255 as u64)) as u8)
+    volatile_write((tbl + (9 as u64)) as @u8, ((lba >> (32 as u64)) & (255 as u64)) as u8)
+    volatile_write((tbl + (10 as u64)) as @u8, ((lba >> (40 as u64)) & (255 as u64)) as u8)
+    volatile_write((tbl + (12 as u64)) as @u8, (count_sectors & (255 as u64)) as u8)
+    volatile_write((tbl + (13 as u64)) as @u8, ((count_sectors >> (8 as u64)) & (255 as u64)) as u8)
+    // PRDT entry 0 at table+128: dba, reserved, dbc-1 (bit31 = I).
+    volatile_write((tbl + (128 as u64)) as @u32, bufphys as u32)
+    volatile_write((tbl + (132 as u64)) as @u32, (bufphys >> (32 as u64)) as u32)
+    volatile_write((tbl + (140 as u64)) as @u32, ((bytes - (1 as u64)) & (4194303 as u64)) as u32)
+    ah_fence()
+    ah_wr((256 as u64) + (56 as u64), ah_rd((256 as u64) + (56 as u64)) | (1 as u32))
+    mut guard: u64 = 0 as u64
+    loop guard < (10000000 as u64) and (ah_port_rd((56 as u64)) & (1 as u32)) != (0 as u32) {
+        guard += 1
+    }
+    let isv: u32 = ah_port_rd((16 as u64))
+    ah_port_wr((16 as u64), 4294967295 as u32)
+    if guard >= (10000000 as u64) {
+        serial_write("[ahci] command timeout\r\n")
+        return false
+    }
+    if (isv & (1073741824 as u32)) != (0 as u32) {
+        serial_write("[ahci] task file error\r\n")
+        return false
+    }
+    return true
+}
+
+view act ahci_init() -> bool {
+    if g_ahci_ok {
+        return true
+    }
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    mut f_idx: u64 = 0 as u64
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let classdw: u32 = pci_cfg_read32(bus, slot, fn, (8 as u32))
+            let cls: u32 = classdw >> (24 as u32)
+            let sub: u32 = (classdw >> (16 as u32)) & (255 as u32)
+            let pi: u32 = (classdw >> (8 as u32)) & (255 as u32)
+            if (cls & (255 as u32)) == (1 as u32) and sub == (6 as u32) and pi == (1 as u32) {
+                f_idx = idx
+                found = true
+            }
+        }
+        idx += 1
+    }
+    if found == false {
+        return false
+    }
+    let key2: u64 = pci_device_key(f_idx)
+    let bus2: u32 = ((key2 >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot2: u32 = ((key2 >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn2: u32 = ((key2 >> (8 as u64)) & (7 as u64)) as u32
+    let cmd: u32 = pci_cfg_read16(bus2, slot2, fn2, (4 as u32)) as u32
+    pci_cfg_write16(bus2, slot2, fn2, (4 as u32), (cmd | (6 as u32)) as u16)
+    let base: u64 = pci_device_bar(f_idx, 5 as u64)
+    if base == (0 as u64) {
+        serial_write("[ahci] BAR5 missing\r\n")
+        return false
+    }
+    g_ahci_base = base
+    // HBA enable + port 0 bring-up.
+    ah_wr(4 as u64, ah_rd(4 as u64) | (2147483648 as u32))
+    ah_wr(4 as u64, ah_rd(4 as u64) & ~(1 as u32))
+    let pi: u32 = ah_rd(12 as u64)
+    if (pi & (1 as u32)) == (0 as u32) {
+        serial_write("[ahci] port 0 not implemented\r\n")
+        return false
+    }
+    // Wait for link (PxSSTS.DET==3), bounded.
+    mut guard: u64 = 0 as u64
+    loop guard < (1000000 as u64) and (ah_port_rd((40 as u64)) & (15 as u32)) != (3 as u32) {
+        guard += 1
+    }
+    if guard >= (1000000 as u64) {
+        serial_write("[ahci] no link on port 0\r\n")
+        return false
+    }
+    if ah_port_rd((36 as u64)) != (257 as u32) {
+        serial_write("[ahci] port 0 signature not SATA\r\n")
+        return false
+    }
+    // Stop port, clear error status, install tables, restart.
+    let pcmd: u32 = ah_port_rd((24 as u64))
+    ah_port_wr((24 as u64), pcmd & ~(1 as u32))
+    guard = 0 as u64
+    loop guard < (1000000 as u64) and (ah_port_rd((24 as u64)) & (32768 as u32)) != (0 as u32) {
+        guard += 1
+    }
+    ah_port_wr((48 as u64), 4294967295 as u32)
+    ah_port_wr((16 as u64), 4294967295 as u32)
+    g_ahci_clb = pmm_alloc_contig(1 as u64)
+    g_ahci_fis = pmm_alloc_contig(1 as u64)
+    g_ahci_tbl = pmm_alloc_contig(1 as u64)
+    g_ahci_bounce = pmm_alloc_contig(1 as u64)
+    if g_ahci_clb == (0 as u64) or g_ahci_fis == (0 as u64) or g_ahci_tbl == (0 as u64) or g_ahci_bounce == (0 as u64) {
+        serial_write("[ahci] table allocation failed\r\n")
+        return false
+    }
+    ah_zero_page(g_ahci_clb)
+    ah_zero_page(g_ahci_fis)
+    ah_zero_page(g_ahci_tbl)
+    ah_zero_page(g_ahci_bounce)
+    ah_port_wr(0 as u64, g_ahci_clb as u32)
+    ah_port_wr(4 as u64, (g_ahci_clb >> (32 as u64)) as u32)
+    ah_port_wr(8 as u64, g_ahci_fis as u32)
+    ah_port_wr(12 as u64, (g_ahci_fis >> (32 as u64)) as u32)
+    ah_port_wr((56 as u64), 0 as u32)
+    ah_port_wr((24 as u64), (pcmd & ~(1 as u32)) | (1 as u32) | (16 as u32))
+    // IDENTIFY into the bounce page.
+    if ahci_exec(0xEC as u8, 0 as u64, 1 as u64, g_ahci_bounce, 512 as u64) == false {
+        serial_write("[ahci] IDENTIFY failed\r\n")
+        return false
+    }
+    let lo100: u64 = volatile_read((g_ahci_bounce + (200 as u64)) as @u32) as u64
+    let hi100: u64 = volatile_read((g_ahci_bounce + (204 as u64)) as @u32) as u64
+    g_ahci_sectors = lo100 | (hi100 << (32 as u64))
+    if g_ahci_sectors == (0 as u64) {
+        let lo60: u64 = volatile_read((g_ahci_bounce + (120 as u64)) as @u32) as u64
+        let hi60: u64 = volatile_read((g_ahci_bounce + (124 as u64)) as @u32) as u64
+        g_ahci_sectors = lo60 | (hi60 << (32 as u64))
+    }
+    g_ahci_ok = true
+    klog_dec("[ahci] sectors=", g_ahci_sectors)
+    serial_write("[ahci] ready\r\n")
+    return true
+}
+
+act ah_copy(dst: u64, src: u64, n: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+        i += 1
+    }
+}
+
+view act ahci_read(lba: u32, dst: u64, nbytes: u32) -> bool {
+    if g_ahci_ok == false {
+        return false
+    }
+    mut done: u32 = 0 as u32
+    loop done < nbytes {
+        mut chunk_bytes: u32 = 4096 as u32
+        if nbytes - done < chunk_bytes {
+            chunk_bytes = nbytes - done
+        }
+        let chunk_secs: u64 = (chunk_bytes / (512 as u32)) as u64
+        if ahci_exec(0x25 as u8, (lba as u64) + (done / (512 as u32) as u64), chunk_secs, g_ahci_bounce, chunk_bytes as u64) == false {
+            return false
+        }
+        ah_copy(dst + (done as u64), g_ahci_bounce, chunk_bytes as u64)
+        done += chunk_bytes
+    }
+    return true
+}
+
+view act ahci_write(lba: u32, src: u64, nbytes: u32) -> bool {
+    if g_ahci_ok == false {
+        return false
+    }
+    mut done: u32 = 0 as u32
+    loop done < nbytes {
+        mut chunk_bytes: u32 = 4096 as u32
+        if nbytes - done < chunk_bytes {
+            chunk_bytes = nbytes - done
+        }
+        let chunk_secs: u64 = (chunk_bytes / (512 as u32)) as u64
+        ah_copy(g_ahci_bounce, src + (done as u64), chunk_bytes as u64)
+        if ahci_exec(0x35 as u8, (lba as u64) + (done / (512 as u32) as u64), chunk_secs, g_ahci_bounce, chunk_bytes as u64) == false {
+            return false
+        }
+        done += chunk_bytes
+    }
+    return true
+}

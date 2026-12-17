@@ -1,0 +1,23 @@
+// canary_test.vl — stack-canary failure path test (ROADMAP T51).
+//
+// Invokes __stack_chk_fail directly (panic.c): it must route
+// through the panic printer with the canary message and never
+// return. (The guard symbol itself is randomized in boot.S and
+// referenced by every protected kernel frame; this case proves
+// the fail handler is linked and reaches the panic sink.)
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo stack canary test (T51) ===\r\n")
+    cpu_install()
+    serial_write("[canary] invoking stack-chk fail\r\n")
+    asm("call __stack_chk_fail")
+    serial_write("[canary] UNREACHABLE: chk_fail returned\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,150 @@
+// kmain.vl — Velo kernel entry (ROADMAP M2/M3).
+//
+// Freestanding only: no std.* imports, no hosted libc, no OS allocators.
+// Hardware access:
+//   * COM1 serial + klog        (drivers/serial.vl)
+//   * VGA text @ 0xB8000        (volatile_write below)
+//   * buffer zone arena         (zone(@slab[0], 256) below)
+//   * GDT/IDT/PIC/PIT/keyboard  (arch/x86_64/cpu.vl, isr.S, cpu_data.S)
+//
+// Entry `kmain` is called from `_start` in boot.S in long mode; .bss is
+// already zeroed. M3: cpu_install() sets up tables/devices with
+// interrupts off, then sti + hlt loop (timer IRQ logs every 100 ticks,
+// keyboard IRQ logs scancodes).
+use "drivers/serial.vl"
+use "arch/x86_64/cpu.vl"
+use "mm/pmm.vl"
+use "mm/heap.vl"
+use "drivers/pci.vl"
+use "drivers/apic.vl"
+use "drivers/acpi.vl"
+use "drivers/rtc.vl"
+use "drivers/hpet.vl"
+use "drivers/fb.vl"
+use "drivers/ata.vl"
+use "mm/vfs.vl"
+use "arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+// --- VGA text mode (0xB8000, volatile MMIO) --------------------------------
+
+mut g_vga_row: u64 = 0 as u64
+
+act vga_write(msg: string) -> void {
+    let vga: @u16 = 0xB8000 as @u16
+    mut i: i32 = 0
+    loop msg[i] != (0 as u8) {
+        let cell: u16 = (msg[i] as u16) | ((0x0F as u16) << 8)
+        volatile_write(vga + (g_vga_row * (80 as u64)) + (i as u64), cell)
+        i += 1
+    }
+    g_vga_row += 1
+    if g_vga_row >= (24 as u64) {
+        g_vga_row = 0 as u64
+    }
+}
+
+// --- Kernel entry -----------------------------------------------------------
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+
+    // Buffer-backed zone arena over caller-owned static storage:
+    // O(1) bump allocation with watermark reset, zero OS allocator calls.
+    mut slab: [256]u8
+    mut arena_ok: bool = false
+    zone (@slab[0], 256) {
+        let scratch: @u16 = zone_alloc(@u16, 4)
+        scratch[0] = 0x4F4B as u16
+        if scratch[0] == (0x4F4B as u16) and scratch[3] == (0 as u16) {
+            arena_ok = true
+        }
+    }
+
+    serial_init()
+    serial_write("\r\n=== Velo kernel (M4) ===\r\n")
+    serial_write("Hello from Velo kernel!\r\n")
+    vga_write("Hello from Velo kernel!")
+    let kf: act(u64) -> void = kmain
+    klog_hex64("kmain @ ", kf as u64)
+    if arena_ok {
+        klog_dec("zone arena ok = ", 1 as u64)
+        serial_write("[zone arena ok]\r\n")
+    } else {
+        klog_dec("zone arena ok = ", 0 as u64)
+    }
+
+    cpu_install()
+    vga_write("[boot] cpu ok")
+    pmm_init(mb_info)
+    vga_write("[boot] pmm ok")
+    acpi_init(mb_info)
+    rtc_init_log()
+    hpet_init()
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    vga_write("[boot] apic ok")
+    heap_init()
+    let ndev: u64 = pci_enum()
+    klog_dec("[pci] devices=", ndev)
+    vga_write("[boot] pci ok")
+    if fb_init(mb_info) {
+        fb_write("VELO KERNEL M5\r\n")
+        fb_write("FRAMEBUFFER OK\r\n")
+    }
+    vga_write("[boot] fb done")
+    if ata_identify() {
+        serial_write("[ata] IDENTIFY ok\r\n")
+        let sum: u32 = ata_read_checksum(0 as u32, 1 as u32)
+        klog_hex64("[ata] sector0 word sum=", sum as u64)
+    } else {
+        serial_write("[ata] no device\r\n")
+    }
+    // Mount via the blk layer (AHCI → virtio-blk → ATA probe):
+    // a disk on any controller can be the root (T54-plan P2).
+    if vfs_init() {
+        vfs_list()
+    }
+    vga_write("[boot] ata/vfs done")
+    let smoke: u64 = heap_alloc(64 as u64)
+    if smoke != (0 as u64) {
+        volatile_write(smoke as @u64, 0x4D34 as u64)
+        let back: u64 = volatile_read(smoke as @u64)
+        if back == (0x4D34 as u64) {
+            serial_write("[heap] smoke ok\r\n")
+        }
+        heap_free(smoke)
+    } else {
+        serial_write("[heap] smoke alloc failed\r\n")
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    serial_write("[cpu] interrupts on\r\n")
+    // Init (T54-shell): launch the shell from the VFS disk if
+    // present, else from a boot module holding an ELF (ISO boot
+    // carries shell.elf as module 1). Failure is non-fatal:
+    // the kernel keeps ticking headless on serial.
+    let sh_slot: i64 = launcher_exec("USER_Q.ELF", "shell", "", 0 as u64)
+    if sh_slot >= (0 as i64) {
+        klog_dec("[init] shell thread=", sh_slot as u64)
+        vga_write("[init] shell started")
+    } else {
+        let sh_mod: i64 = launcher_exec_module(0 as u64)
+        if sh_mod >= (0 as i64) {
+            klog_dec("[init] module shell thread=", sh_mod as u64)
+            vga_write("[init] module shell started")
+        } else {
+            serial_write("[init] no shell available\r\n")
+            vga_write("[init] no shell (add disk.img)")
+        }
+    }
+
+    loop {
+        asm("hlt")
+    }
+}

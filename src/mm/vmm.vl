@@ -1,0 +1,475 @@
+// vmm.vl — virtual memory mapping over the boot page tables (M4).
+//
+// boot.S built identity 2 MiB PS mappings for the first 4 GiB under
+// CR3 = page_tables (boot.S .bss). This module walks that hierarchy
+// (read_cr3 as root), allocates missing intermediate tables from the
+// PMM, splits 2 MiB PS entries into sixteen 4 KiB PTs worth of
+// identity entries when a 4 KiB mapping lands inside them, and can
+// unmap. All table memory edits go through volatile_read/write.
+use "../drivers/serial.vl"
+use "pmm.vl"
+
+extern act page_tables_base() -> u64
+
+act vmm_halt(msg: string) -> void {
+    asm("cli")
+    serial_write(msg)
+    loop {
+        asm("hlt")
+    }
+}
+
+act read_cr3() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr3, %0" : "=r"(v))
+    return v
+}
+
+view act vmm_current_cr3() -> u64 {
+    return read_cr3()
+}
+
+view act vmm_zero_page(addr: u64) -> void {
+    zero_page(addr)
+}
+
+act invlpg(va: u64) -> void {
+    asm("invlpg (%0)" : : "r"(va) : "memory")
+}
+
+act phys_mask() -> u64 {
+    return (0xFFFFFFFFFFFFF000 as u64)
+}
+
+act tab_read(table: u64, idx: u64) -> u64 {
+    let slot: @u64 = (table + (idx << (3 as u64))) as @u64
+    return volatile_read(slot)
+}
+
+view act vmm_tab_read(table: u64, idx: u64) -> u64 {
+    return tab_read(table, idx)
+}
+
+view act vmm_phys_mask() -> u64 {
+    return phys_mask()
+}
+
+extern act cow_refs_base() -> u64
+
+// COW refcount helpers (T54-fork): 0 means implicit sole owner.
+view act cow_ref_get(pa: u64) -> u64 {
+    return volatile_read((cow_refs_base() + (pa >> (12 as u64)) * (2 as u64)) as @u16) as u64
+}
+
+view act cow_ref_set(pa: u64, v: u64) -> void {
+    volatile_write((cow_refs_base() + (pa >> (12 as u64)) * (2 as u64)) as @u16, v as u16)
+}
+
+// COW-marked present leaf? (marker bit9 set, writable bit clear
+// — faulted-in demand pages have W=1; refs==0 pages are never
+// shared, so a marker with no refcount is not COW-owned).
+act cow_is_marked(pte: u64) -> bool {
+    return (pte & (1 as u64)) != (0 as u64) and (pte & (512 as u64)) != (0 as u64) and (pte & (2 as u64)) == (0 as u64)
+}
+
+// Refcount-aware free of a USER leaf being removed from an AS
+// being destroyed/unmapped (T54-fork): shared COW pages are
+// freed only when the last sharer lets go.
+view act vmm_free_user_leaf(pte: u64) -> void {
+    let lphys: u64 = pte & (0x000FFFFFFFFFFFF000 as u64)
+    if lphys < vmm_kend() or lphys >= pmm_ram_limit() {
+        return
+    }
+    if cow_is_marked(pte) {
+        let r: u64 = cow_ref_get(lphys)
+        if r > (1 as u64) {
+            cow_ref_set(lphys, r - (1 as u64))
+            return
+        }
+        cow_ref_set(lphys, 0 as u64)
+    }
+    pmm_free_page(lphys)
+}
+
+act tab_write(table: u64, idx: u64, val: u64) -> void {
+    let slot: @u64 = (table + (idx << (3 as u64))) as @u64
+    volatile_write(slot, val)
+}
+
+act zero_page(addr: u64) -> void {
+    let p: @u64 = addr as @u64
+    mut i: i32 = 0
+    loop i < 512 {
+        volatile_write(p + i, 0 as u64)
+        i += 1
+    }
+}
+
+// Physical kernel_end (PMM-owned threshold, T25): PMM never hands
+// out pages below it, so table pages at/above it are vmm-allocated
+// and safe to return; boot tables below it must never be freed.
+mut g_vmm_kend: u64 = 0 as u64
+
+act vmm_kend() -> u64 {
+    if g_vmm_kend == (0 as u64) {
+        g_vmm_kend = kernel_end_addr() - hh_base()
+    }
+    return g_vmm_kend
+}
+
+act vmm_table_empty(tab: u64) -> bool {
+    mut i: u64 = 0 as u64
+    mut empty: bool = true
+    loop i < (512 as u64) and empty {
+        if tab_read(tab, i) != (0 as u64) {
+            empty = false
+        }
+        i += 1
+    }
+    return empty
+}
+
+// Allocate a zeroed table page; entry flags = present|writable.
+// Returns 0 on OOM (callers treat as fatal for this milestone).
+act alloc_table() -> u64 {
+    let page: u64 = pmm_alloc_page()
+    if page == (0 as u64) {
+        vmm_halt("[vmm] out of memory allocating page table\r\n")
+    }
+    zero_page(page)
+    return page
+}
+
+// Split a 2 MiB PS entry in PD[idx] into a PT of 512 identity 4 KiB
+// entries preserving entry flags (minus PS) and NX. Returns PT base.
+act split_ps(pd: u64, idx: u64, pde: u64) -> u64 {
+    let pt: u64 = alloc_table()
+    let base2m: u64 = pde & phys_mask()
+    mut lowflags: u64 = pde & (0xFFF as u64)
+    lowflags = lowflags & ~(128 as u64)
+    let nx: u64 = pde & ((1 as u64) << (63 as u64))
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        tab_write(pt, i, base2m + (i << (12 as u64)) | lowflags | nx)
+        i += 1
+    }
+    tab_write(pd, idx, pt | lowflags)
+    return pt
+}
+
+// Walk/create the PT for va (USER propagated when flags&4, PS
+// split as needed) and return its physical base. Extracted from
+// vmm_map (T26) so lazy/demand mappings share the exact walk.
+act vmm_pt_for(va: u64, flags: u64) -> u64 {
+    let pml4: u64 = read_cr3()
+    let pml4_idx: u64 = (va >> (39 as u64)) & (511 as u64)
+    mut ent: u64 = tab_read(pml4, pml4_idx)
+    if (ent & (1 as u64)) == (0 as u64) {
+        let tbl: u64 = alloc_table()
+        ent = tbl | (3 as u64) | (flags & (4 as u64))
+        tab_write(pml4, pml4_idx, ent)
+    } else if (flags & (4 as u64)) != (0 as u64) and (ent & (4 as u64)) == (0 as u64) {
+        // Pre-existing (e.g. boot identity) entry: CPL3 walks need
+        // USER at every level, not just the PTE (M7 ring3 fetch fault).
+        ent = ent | (4 as u64)
+        tab_write(pml4, pml4_idx, ent)
+    }
+    let pdpt: u64 = ent & phys_mask()
+    let pdpt_idx: u64 = (va >> (30 as u64)) & (511 as u64)
+    ent = tab_read(pdpt, pdpt_idx)
+    if (ent & (1 as u64)) == (0 as u64) {
+        let tbl: u64 = alloc_table()
+        ent = tbl | (3 as u64) | (flags & (4 as u64))
+        tab_write(pdpt, pdpt_idx, ent)
+    } else if (flags & (4 as u64)) != (0 as u64) and (ent & (4 as u64)) == (0 as u64) {
+        ent = ent | (4 as u64)
+        tab_write(pdpt, pdpt_idx, ent)
+    }
+    if (ent & (128 as u64)) != (0 as u64) {
+        vmm_halt("[vmm] 2 MiB PS entry not supported\r\n")
+    }
+    let pd: u64 = ent & phys_mask()
+    let pd_idx: u64 = (va >> (21 as u64)) & (511 as u64)
+    ent = tab_read(pd, pd_idx)
+    mut pt: u64 = 0 as u64
+    if (ent & (1 as u64)) == (0 as u64) {
+        pt = alloc_table()
+        tab_write(pd, pd_idx, pt | (3 as u64) | (flags & (4 as u64)))
+    } else if (ent & (128 as u64)) != (0 as u64) {
+        pt = split_ps(pd, pd_idx, ent)
+        if (flags & (4 as u64)) != (0 as u64) {
+            tab_write(pd, pd_idx, tab_read(pd, pd_idx) | (4 as u64))
+        }
+    } else {
+        pt = ent & phys_mask()
+        if (flags & (4 as u64)) != (0 as u64) and (ent & (4 as u64)) == (0 as u64) {
+            tab_write(pd, pd_idx, ent | (4 as u64))
+        }
+    }
+    return pt
+}
+
+view act vmm_map(va: u64, pa: u64, flags: u64) -> bool {
+    let pt: u64 = vmm_pt_for(va, flags)
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    tab_write(pt, pt_idx, pa | flags)
+    invlpg(va)
+    return true
+}
+
+// Demand mappings (T26): not-present PTE encodings faulted in by
+// sched_demand_fault_in (cpu.vl). Bits [11:9] tag: 101 = demand-
+// zero (RW), 110 = demand-file (RO). Bit1 = writable (zero only),
+// bit2 = U/S, bit63 = NX, bits[41:12] = file page number (file
+// only), bits[44:42] = boot-module index (file only). Present
+// demand PTEs carry bit9 = demand marker, bit10 = file-kind.
+
+// Clear the leaf mapping at va (splitting PS entries as needed so
+// the guard page below a stack is truly unmapped even inside an
+// identity-mapped block). Already-unmapped VAs are a no-op.
+view act vmm_guard_page(va: u64) -> void {
+    let pt: u64 = vmm_pt_for(va, 0 as u64)
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    tab_write(pt, pt_idx, 0 as u64)
+    invlpg(va)
+}
+
+view act vmm_map_lazy_zero(va: u64, flags: u64) -> bool {
+    let pt: u64 = vmm_pt_for(va, flags)
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    let enc: u64 = ((5 as u64) << (9 as u64)) | (2 as u64) | (flags & (4 as u64)) | (flags & ((1 as u64) << (63 as u64)))
+    tab_write(pt, pt_idx, enc)
+    invlpg(va)
+    return true
+}
+
+view act vmm_map_lazy_file(va: u64, module: u64, file_off: u64, flags: u64) -> bool {
+    if module >= (8 as u64) {
+        return false
+    }
+    let pt: u64 = vmm_pt_for(va, flags)
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    let enc: u64 = ((6 as u64) << (9 as u64)) | (module << (42 as u64)) | (((file_off >> (12 as u64)) & (0x3FFFFFF as u64)) << (12 as u64)) | (flags & (4 as u64)) | (flags & ((1 as u64) << (63 as u64)))
+    tab_write(pt, pt_idx, enc)
+    invlpg(va)
+    return true
+}
+
+// Second-chance reclaim (T26): scan the low half of `root` for
+// present demand-zero pages (bit9 marker, bit10 clear). Pass 1
+// clears accessed bits (with invlpg); pass 2 evicts pages that
+// stayed untouched and clean (dirty demand pages are kept — there
+// is no swap backing yet). Returns the number evicted.
+view act vmm_reclaim_as(root: u64, max_evict: u64) -> u64 {
+    if root == (0 as u64) {
+        return 0 as u64
+    }
+    mut evicted: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < (256 as u64) and evicted < max_evict {
+        let e4: u64 = tab_read(root, i)
+        if (e4 & (1 as u64)) != (0 as u64) and (e4 & (128 as u64)) == (0 as u64) {
+            let pdpt: u64 = e4 & phys_mask()
+            mut j: u64 = 0 as u64
+            loop j < (512 as u64) and evicted < max_evict {
+                let e2: u64 = tab_read(pdpt, j)
+                if (e2 & (1 as u64)) != (0 as u64) and (e2 & (128 as u64)) == (0 as u64) {
+                    let pd: u64 = e2 & phys_mask()
+                    mut k: u64 = 0 as u64
+                    loop k < (512 as u64) and evicted < max_evict {
+                        let e3: u64 = tab_read(pd, k)
+                        if (e3 & (1 as u64)) != (0 as u64) and (e3 & (128 as u64)) == (0 as u64) {
+                            let pt: u64 = e3 & phys_mask()
+                            let vbase: u64 = (i << (39 as u64)) | (j << (30 as u64)) | (k << (21 as u64))
+                            mut t: u64 = 0 as u64
+                            loop t < (512 as u64) {
+                                let pte: u64 = tab_read(pt, t)
+                                if (pte & (1 as u64)) != (0 as u64) and ((pte >> (9 as u64)) & (1 as u64)) == (1 as u64) and ((pte >> (10 as u64)) & (1 as u64)) == (0 as u64) and (pte & (32 as u64)) != (0 as u64) {
+                                    tab_write(pt, t, pte & ~(32 as u64))
+                                    invlpg(vbase | (t << (12 as u64)))
+                                }
+                                t += 1
+                            }
+                            mut t2: u64 = 0 as u64
+                            loop t2 < (512 as u64) and evicted < max_evict {
+                                let pte2: u64 = tab_read(pt, t2)
+                                if (pte2 & (1 as u64)) != (0 as u64) and ((pte2 >> (9 as u64)) & (1 as u64)) == (1 as u64) and ((pte2 >> (10 as u64)) & (1 as u64)) == (0 as u64) and (pte2 & (32 as u64)) == (0 as u64) and (pte2 & (64 as u64)) == (0 as u64) {
+                                    let enc: u64 = ((5 as u64) << (9 as u64)) | (2 as u64) | (pte2 & (4 as u64)) | (pte2 & ((1 as u64) << (63 as u64)))
+                                    tab_write(pt, t2, enc)
+                                    invlpg(vbase | (t2 << (12 as u64)))
+                                    pmm_free_page(pte2 & phys_mask())
+                                    evicted += 1
+                                }
+                                t2 += 1
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    return evicted
+}
+
+view act vmm_unmap(va: u64) -> bool {
+    let pml4: u64 = read_cr3()
+    let pml4_idx: u64 = (va >> (39 as u64)) & (511 as u64)
+    let ent: u64 = tab_read(pml4, pml4_idx)
+    if (ent & (1 as u64)) == (0 as u64) {
+        return false
+    }
+    let pdpt: u64 = ent & phys_mask()
+    let pdpt_idx: u64 = (va >> (30 as u64)) & (511 as u64)
+    let ent2: u64 = tab_read(pdpt, pdpt_idx)
+    if (ent2 & (1 as u64)) == (0 as u64) {
+        return false
+    }
+    if (ent2 & (128 as u64)) != (0 as u64) {
+        return false
+    }
+    let pd: u64 = ent2 & phys_mask()
+    let pd_idx: u64 = (va >> (21 as u64)) & (511 as u64)
+    let ent3: u64 = tab_read(pd, pd_idx)
+    if (ent3 & (1 as u64)) == (0 as u64) {
+        return false
+    }
+    if (ent3 & (128 as u64)) != (0 as u64) {
+        return false
+    }
+    let pt: u64 = ent3 & phys_mask()
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    if (tab_read(pt, pt_idx) & (1 as u64)) == (0 as u64) {
+        return false
+    }
+    tab_write(pt, pt_idx, 0 as u64)
+    invlpg(va)
+    // Reclaim empty intermediate tables (T25): only PMM-owned
+    // pages (phys >= kernel_end) are freed; boot tables sit below
+    // kernel_end and shared identity splits stay while non-empty.
+    // Climbing stops at the first table that is not freed.
+    let kend: u64 = vmm_kend()
+    if pt >= kend and vmm_table_empty(pt) {
+        pmm_free_page(pt)
+        tab_write(pd, pd_idx, 0 as u64)
+        if pd >= kend and vmm_table_empty(pd) {
+            pmm_free_page(pd)
+            tab_write(pdpt, pdpt_idx, 0 as u64)
+            if pdpt >= kend and vmm_table_empty(pdpt) {
+                pmm_free_page(pdpt)
+                tab_write(pml4, pml4_idx, 0 as u64)
+            }
+        }
+    }
+    return true
+}
+
+act vmm_destroy_pt(pt: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        let e: u64 = tab_read(pt, i)
+        if (e & (1 as u64)) != (0 as u64) {
+            if (e & (4 as u64)) != (0 as u64) {
+                // USER leaf: owned data page, return to PMM — only
+                // inside managed RAM (MMIO leaves are dropped).
+                // Mask to physical bits 51:12 (phys_mask keeps NX).
+                let lphys: u64 = e & (0x000FFFFFFFFFFFF000 as u64)
+                if lphys >= vmm_kend() and lphys < pmm_ram_limit() {
+                    klog_hex64("[vmm] dbg free leaf=", lphys)
+                    vmm_free_user_leaf(e)
+                }
+            }
+            // Non-USER leaves are identity/kernel mappings: drop
+            // the entry only (the physical page is not ours).
+            tab_write(pt, i, 0 as u64)
+        }
+        i += 1
+    }
+    pmm_free_page(pt)
+}
+
+act vmm_destroy_pd(pd: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        let e: u64 = tab_read(pd, i)
+        if (e & (1 as u64)) != (0 as u64) {
+            if (e & (128 as u64)) != (0 as u64) {
+                // 2 MiB leaf: USER huge pages freed per subpage;
+                // kernel identity leaves dropped only.
+                if (e & (4 as u64)) != (0 as u64) {
+                    let base: u64 = e & (0x000FFFFFFFFFFFF000 as u64)
+                    if base >= vmm_kend() and base < pmm_ram_limit() {
+                        mut p: u64 = 0 as u64
+                        loop p < (512 as u64) {
+                            pmm_free_page(base + p * (4096 as u64))
+                            p += 1
+                        }
+                    }
+                }
+            } else {
+                vmm_destroy_pt(e & phys_mask())
+            }
+            tab_write(pd, i, 0 as u64)
+        }
+        i += 1
+    }
+    pmm_free_page(pd)
+}
+
+// Destroy a per-thread address space (T25, gap 5.3): walk the low
+// half (PML4 0..255 — the only per-AS part; 256..511 are shared
+// kernel clones and are never touched), free USER leaf pages and
+// every intermediate table, then the root. The kernel root (boot
+// page_tables) and 0 are refused. Slot 0 is restricted to its
+// deep-copied entry-0 subtree (see clone rules in cpu.vl
+// sched_new_address_space); PML4[1..255] subtrees are AS-owned.
+view act vmm_destroy_as(root: u64) -> void {
+    if root == (0 as u64) {
+        return
+    }
+    if root == page_tables_base() {
+        return
+    }
+    mut i: u64 = 0 as u64
+    loop i < (256 as u64) {
+        let e: u64 = tab_read(root, i)
+        if (e & (1 as u64)) != (0 as u64) {
+            if (e & (128 as u64)) == (0 as u64) {
+                // PDPT present (no 1 GiB leaves are created by the
+                // loader; a stray PS entry is dropped, not freed).
+                let pdpt: u64 = e & phys_mask()
+                if i == (0 as u64) {
+                    // Slot-0 PDPT is fully deep-copied at clone time
+                    // (T30): every present subtree is AS-owned except
+                    // PS leaves (dropped in destroy_pd) — walk all.
+                    mut j0: u64 = 0 as u64
+                    loop j0 < (512 as u64) {
+                        let e2: u64 = tab_read(pdpt, j0)
+                        if (e2 & (1 as u64)) != (0 as u64) and (e2 & (128 as u64)) == (0 as u64) {
+                            vmm_destroy_pd(e2 & phys_mask())
+                        }
+                        j0 += 1
+                    }
+                } else {
+                    mut j: u64 = 0 as u64
+                    loop j < (512 as u64) {
+                        let e2: u64 = tab_read(pdpt, j)
+                        if (e2 & (1 as u64)) != (0 as u64) {
+                            if (e2 & (128 as u64)) == (0 as u64) {
+                                vmm_destroy_pd(e2 & phys_mask())
+                            }
+                            tab_write(pdpt, j, 0 as u64)
+                        }
+                        j += 1
+                    }
+                }
+                pmm_free_page(pdpt)
+            }
+            tab_write(root, i, 0 as u64)
+        }
+        i += 1
+    }
+    pmm_free_page(root)
+}

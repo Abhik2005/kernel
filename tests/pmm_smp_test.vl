@@ -1,0 +1,218 @@
+// pmm_smp_test.vl — SMP PMM allocator race stress (ROADMAP T4/gap 5.1).
+//
+// QEMU -smp 2. BSP thread (main, CPU0), thread A (CPU0) and thread B
+// (CPU1) each run 2000 alloc/write/readback/free cycles against the
+// PMM concurrently, with per-CPU patterns (1<<60, 2<<60, 3<<60 | i).
+// A double-handed page shows up as a pattern mismatch. Main finally
+// checks the free-page count returned to its initial value (no leaked
+// or phantom pages from racing hint/counter updates) and logs ok.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act ap_blob_start() -> void
+extern act ap_blob_end() -> void
+extern act ap_stack_top() -> void
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+extern act sched_stack3() -> u64
+extern act tss1_base() -> u64
+
+mut g_ap_count: u64 = 0 as u64
+mut g_fail: u64 = 0 as u64
+mut g_done_a: u64 = 0 as u64
+mut g_done_b: u64 = 0 as u64
+
+data IdtrPacked #packed {
+    limit: u16
+    base: u64
+}
+
+act smp_read_idtr(dst: @IdtrPacked) -> void {
+    asm("sidt (%0)" : : "r"(dst) : "memory")
+}
+
+act smp_read_cr3() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr3, %0" : "=r"(v))
+    return v
+}
+
+act smp_icr_write(lo: u32) -> void {
+    volatile_write(0xFEE00310 as @u32, 0 as u32)
+    volatile_write(0xFEE00300 as @u32, lo)
+}
+
+act smp_delay(n: u64) -> void {
+    mut i: u64 = 0 as u64
+    mut sink: u64 = 0 as u64
+    loop i < n {
+        sink = volatile_read(@g_ap_count)
+        i += 1
+    }
+    loop sink == (0 as u64) and i < (0 as u64) {
+    }
+}
+
+act stress_body(base_pattern: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (2000 as u64) {
+        let pa: u64 = pmm_alloc_page()
+        if pa == (0 as u64) {
+            g_fail = 1 as u64
+        } else {
+            let want: u64 = base_pattern | i
+            volatile_write(pa as @u64, want)
+            if volatile_read(pa as @u64) != want {
+                g_fail = 1 as u64
+            }
+            pmm_free_page(pa)
+        }
+        if i % (500 as u64) == (0 as u64) {
+            let cg: u64 = pmm_alloc_contig(4 as u64)
+            if cg == (0 as u64) {
+                g_fail = 1 as u64
+            } else {
+                volatile_write((cg + (12288 as u64)) as @u64, base_pattern | i)
+                if volatile_read((cg + (12288 as u64)) as @u64) != (base_pattern | i) {
+                    g_fail = 1 as u64
+                }
+                mut k: u64 = 0 as u64
+                loop k < (4 as u64) {
+                    pmm_free_page(cg + k * (4096 as u64))
+                    k += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+act thread_a() -> void {
+    stress_body((1 as u64) << (60 as u64))
+    g_done_a = 1 as u64
+    loop {
+        sched_sleep(100000 as u64)
+    }
+}
+
+act thread_b() -> void {
+    stress_body((2 as u64) << (60 as u64))
+    g_done_b = 1 as u64
+    loop {
+        sched_sleep(100000 as u64)
+    }
+}
+
+act ap_idle() -> void {
+    loop {
+        asm("hlt")
+    }
+}
+
+act ap_main() -> void {
+    serial_write("[ap] online lapic_id=")
+    klog_dec("", lapic_id())
+    g_ap_count = 1 as u64
+    if apic_enable() == false {
+        serial_write("[ap] FAIL apic_enable\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    asm("sti")
+    sched_switch_to(2 as u64)
+    loop {
+        asm("hlt")
+    }
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo PMM SMP stress test (T4) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[smp] FAIL: APIC required for INIT/SIPI\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let fa: act() -> void = thread_a
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_b
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 1 as u64, 0x08 as u64, 0x10 as u64)
+    let fi: act() -> void = ap_idle
+    sched_setup_thread(3 as u64, fi as u64, sched_stack3(), 1 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(4 as u64)
+    sched_set_cpu_current(1 as u64, 3 as u64)
+
+    let bs: act() -> void = ap_blob_start
+    let be: act() -> void = ap_blob_end
+    let src: u64 = bs as u64
+    let blob_len: u64 = (be as u64) - src
+    mut i: u64 = 0 as u64
+    loop i < blob_len {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((0x7000 as u64 + i) as @u8, byte)
+        i += 1
+    }
+    let am: act() -> void = ap_main
+    volatile_write(0x71F8 as @u64, am as u64)
+    volatile_write(0x7200 as @u64, smp_read_cr3())
+    let st: act() -> void = ap_stack_top
+    volatile_write(0x7208 as @u64, st as u64)
+    mut idtr: IdtrPacked = IdtrPacked{ limit: 0 as u16, base: 0 as u64 }
+    smp_read_idtr(@idtr)
+    volatile_write(0x7210 as @u64, idt_copy_base(1 as u64))
+    volatile_write(0x7218 as @u64, idtr.limit as u64)
+    volatile_write(0x7220 as @u64, tss1_base())
+    sched_ap_gdt_slot(0x7000 as u64, 1 as u64)
+    asm("" ::: "memory")
+    sched_tss_set_rsp0(1 as u64, st as u64)
+    let free0: u64 = pmm_free_count()
+
+    smp_icr_write(0xCC500 as u32)
+    smp_delay(2000000 as u64)
+    smp_icr_write(0xC0607 as u32)
+    smp_delay(2000000 as u64)
+    smp_icr_write(0xC0607 as u32)
+    serial_write("[bsp] SIPI sent, polling\r\n")
+
+    mut polls: u64 = 0 as u64
+    loop polls < (200 as u64) and g_ap_count == (0 as u64) {
+        smp_delay(200000 as u64)
+        polls += 1
+    }
+    if g_ap_count != (0 as u64) {
+        serial_write("[bsp] AP online confirmed\r\n")
+    } else {
+        serial_write("[smp] FAIL: AP did not come online\r\n")
+    }
+    asm("sti")
+
+    stress_body((3 as u64) << (60 as u64))
+    loop volatile_read(@g_done_a) == (0 as u64) or volatile_read(@g_done_b) == (0 as u64) {
+        sched_yield()
+    }
+    let free1: u64 = pmm_free_count()
+    klog_dec("[pmm] fail flag=", g_fail)
+    klog_dec("[pmm] free0=", free0)
+    klog_dec("[pmm] free1=", free1)
+    let ok_all: bool = g_fail == (0 as u64) and free1 == free0
+    klog_dec("[pmm] smp stress ok=", bool2u64(ok_all))
+    serial_write("[pmm] smp stress halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

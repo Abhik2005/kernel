@@ -1,0 +1,29 @@
+// fadt_probe.vl — dump FADT fields to locate PM1a_CNT_BLK (T49 probe).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/drivers/acpi.vl"
+
+extern act acpi_find_table(sig_ok: u64) -> u64
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== FADT probe ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    let fadt: u64 = acpi_find_table(0 as u64)
+    klog_hex64("[fadt] base=", fadt)
+    mut o: u64 = 36 as u64
+    loop o < (112 as u64) {
+        serial_write("[fadt] +")
+        klog_dec("", o)
+        klog_hex64("", volatile_read((fadt + o) as @u32) as u64)
+        o += 4 as u64
+    }
+    serial_write("[fadt] done\r\n")
+    asm("cli")
+    loop { asm("hlt") }
+}

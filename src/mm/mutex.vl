@@ -1,0 +1,367 @@
+// mutex.vl — spin mutex with scheduler-aware waiting (ROADMAP M15),
+// hardened in T23 (gap 4.5).
+//
+// Lock word is a caller-owned u64: 0 = free, N = held by thread N-1
+// (owner token = sched_current_thread()+1; 0xFFFF...FF = held by a
+// non-thread context: idle/IRQ/pre-scheduler). Acquire is a single
+// `lock cmpxchg` 0->token (SMP-safe, no restore window); contended
+// waiters spin briefly, then sched_yield(). Owner tracking checks
+// on every entry point: recursive lock/try-lock, unlock by
+// non-owner, and unlock of a free lock are logged, counted
+// (mutex_violations()), and refused (the call becomes a no-op
+// instead of deadlocking or corrupting the word).
+// mutex_lock_irq/mutex_unlock_irq form the IRQ-safe pair (flags
+// save + cli around a pause-only acquire — never yields in dispatch
+// context). mutex_try_lock_timeout bounds acquisition by scheduler
+// ticks. Still no priority inheritance.
+use "../arch/x86_64/cpu.vl"
+use "../drivers/serial.vl"
+
+mut g_mutex_violations: u64 = 0 as u64
+
+view act mutex_violations() -> u64 {
+    return g_mutex_violations
+}
+
+act mutex_owner_token() -> u64 {
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) {
+        return (0 as u64) - (1 as u64)
+    }
+    return cur + (1 as u64)
+}
+
+act mutex_cas_try(lock: @u64, token: u64) -> bool {
+    mut expected: u64 = 0 as u64
+    asm("lock cmpxchg %2, (%1)" : "+a"(expected) : "r"(lock), "r"(token) : "memory")
+    return expected == (0 as u64)
+}
+
+act mutex_note_violation(msg: string) -> void {
+    g_mutex_violations += 1
+    serial_write(msg)
+}
+
+view act mutex_try_lock(lock: @u64) -> bool {
+    let token: u64 = mutex_owner_token()
+    if token != ((0 as u64) - (1 as u64)) and volatile_read(lock) == token {
+        mutex_note_violation("[mutex] recursive try_lock\r\n")
+        return false
+    }
+    return mutex_cas_try(lock, token)
+}
+
+view act mutex_lock(lock: @u64) -> void {
+    let token: u64 = mutex_owner_token()
+    if token != ((0 as u64) - (1 as u64)) and volatile_read(lock) == token {
+        // Recursive lock: refuse (would deadlock) and count it; the
+        // caller continues believing it holds the (outer) lock.
+        mutex_note_violation("[mutex] recursive lock\r\n")
+        return
+    }
+    mut spins: u64 = 0 as u64
+    loop mutex_try_lock(lock) == false {
+        if spins < (1000 as u64) {
+            asm("pause")
+        } else {
+            sched_yield()
+        }
+        spins += 1
+    }
+}
+
+view act mutex_unlock(lock: @u64) -> bool {
+    let token: u64 = mutex_owner_token()
+    let word: u64 = volatile_read(lock)
+    if word == (0 as u64) {
+        mutex_note_violation("[mutex] unlock of free mutex\r\n")
+        return false
+    }
+    if word != token {
+        mutex_note_violation("[mutex] unlock by non-owner\r\n")
+        return false
+    }
+    asm("" ::: "memory")
+    volatile_write(lock, 0 as u64)
+    return true
+}
+
+// --- Blocking queues (T22/gap 4.4): semaphores + condition variables ---
+// Waiters block in scheduler state 4 on per-object FIFO queues linked
+// through slot+6 (wait_next). Queue manipulation serializes on
+// g_sync_lock (enqueue+state atomic; signals flip 4->1 under the same
+// lock), so no wakeup is lost between enqueue and block. Semaphores
+// transfer tokens directly to the head waiter (count only grows when
+// nobody waits). Condition variables are Mesa-style with an explicit
+// caller mutex: wait enqueues, releases the mutex, blocks, and
+// reacquires it before returning; signal/broadcast must be called
+// with the mutex held (standard contract). Caller must be a real
+// thread (not the idle context).
+
+extern act sched_sem_table_base() -> u64
+extern act sched_cond_table_base() -> u64
+
+mut g_sync_lock: u64 = 0 as u64
+
+act sync_lock_acquire() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    mut held: bool = false
+    loop held == false {
+        mut want: u64 = 1 as u64
+        asm("lock xchg %0, (%1)" : "+r"(want) : "r"(@g_sync_lock) : "memory")
+        if want == (0 as u64) {
+            held = true
+        } else {
+            asm("pause" ::: "memory")
+        }
+    }
+    return flags
+}
+
+act sync_lock_release(flags: u64) -> void {
+    asm("" ::: "memory")
+    volatile_write(@g_sync_lock, 0 as u64)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+}
+
+act sem_field(idx: u64) -> @u64 {
+    return (sched_sem_table_base() + idx * (32 as u64)) as @u64
+}
+
+act cond_field(idx: u64) -> @u64 {
+    return (sched_cond_table_base() + idx * (32 as u64)) as @u64
+}
+
+// FIFO enqueue of thread `cur` on the queue at head@headp, tail@tailp
+// (caller holds g_sync_lock). Links via slot+6 (wait_next).
+act sched_q_enqueue(cur: u64, headp: @u64, tailp: @u64) -> void {
+    let none: u64 = (0 as u64) - (1 as u64)
+    volatile_write(sched_slot(cur) + 6, none)
+    let tail: u64 = volatile_read(tailp)
+    if tail == none {
+        volatile_write(headp, cur)
+    } else {
+        volatile_write(sched_slot(tail) + 6, cur)
+    }
+    volatile_write(tailp, cur)
+}
+
+// Remove and return the head waiter, or NONE (0-1) when empty.
+act sched_q_dequeue(headp: @u64, tailp: @u64) -> u64 {
+    let none: u64 = (0 as u64) - (1 as u64)
+    let h: u64 = volatile_read(headp)
+    if h == none {
+        return none
+    }
+    let nxt: u64 = volatile_read(sched_slot(h) + 6)
+    volatile_write(headp, nxt)
+    if nxt == none {
+        volatile_write(tailp, none)
+    }
+    volatile_write(sched_slot(h) + 6, none)
+    return h
+}
+
+// Block the calling thread (already state 4, queued) until a signal
+// flips it runnable and the scheduler picks it again. The int 0x20
+// round-trips through sched_on_timer (state 4 treated as blocked:
+// picks another thread or the idle fallback).
+act sched_block_until_runnable() -> void {
+    loop sched_thread_state(sched_current_thread()) == (4 as u64) {
+        asm("int $0x20")
+    }
+}
+
+view act sched_sem_init(idx: u64, initial: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = sem_field(idx)
+    volatile_write(f, initial)
+    volatile_write(f + 1, (0 as u64) - (1 as u64))
+    volatile_write(f + 2, (0 as u64) - (1 as u64))
+    sync_lock_release(flags)
+}
+
+view act sched_sem_wait(idx: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = sem_field(idx)
+    if volatile_read(f) > (0 as u64) {
+        volatile_write(f, volatile_read(f) - (1 as u64))
+        sync_lock_release(flags)
+        return
+    }
+    sched_q_enqueue(cur, f + 1, f + 2)
+    volatile_write(sched_slot(cur) + 2, 4 as u64)
+    sync_lock_release(flags)
+    sched_block_until_runnable()
+}
+
+view act sched_sem_trywait(idx: u64) -> bool {
+    if idx >= (8 as u64) {
+        return false
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = sem_field(idx)
+    mut ok: bool = false
+    if volatile_read(f) > (0 as u64) {
+        volatile_write(f, volatile_read(f) - (1 as u64))
+        ok = true
+    }
+    sync_lock_release(flags)
+    return ok
+}
+
+view act sched_sem_post(idx: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = sem_field(idx)
+    let w: u64 = sched_q_dequeue(f + 1, f + 2)
+    if w == ((0 as u64) - (1 as u64)) {
+        volatile_write(f, volatile_read(f) + (1 as u64))
+    } else {
+        volatile_write(sched_slot(w) + 2, 1 as u64)
+    }
+    sync_lock_release(flags)
+}
+
+view act sched_sem_value(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read(sem_field(idx))
+}
+
+view act sched_cond_init(idx: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = cond_field(idx)
+    volatile_write(f, (0 as u64) - (1 as u64))
+    volatile_write(f + 1, (0 as u64) - (1 as u64))
+    sync_lock_release(flags)
+}
+
+// Mesa wait: enqueue, release lock, block, reacquire before return.
+view act sched_cond_wait(idx: u64, lock: @u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = cond_field(idx)
+    sched_q_enqueue(cur, f, f + 1)
+    volatile_write(sched_slot(cur) + 2, 4 as u64)
+    sync_lock_release(flags)
+    mutex_unlock(lock)
+    sched_block_until_runnable()
+    mutex_lock(lock)
+}
+
+view act sched_cond_signal(idx: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = cond_field(idx)
+    let w: u64 = sched_q_dequeue(f, f + 1)
+    if w != ((0 as u64) - (1 as u64)) {
+        volatile_write(sched_slot(w) + 2, 1 as u64)
+    }
+    sync_lock_release(flags)
+}
+
+view act sched_cond_broadcast(idx: u64) -> void {
+    if idx >= (8 as u64) {
+        return
+    }
+    let flags: u64 = sync_lock_acquire()
+    let f: @u64 = cond_field(idx)
+    mut w: u64 = sched_q_dequeue(f, f + 1)
+    loop w != ((0 as u64) - (1 as u64)) {
+        volatile_write(sched_slot(w) + 2, 1 as u64)
+        w = sched_q_dequeue(f, f + 1)
+    }
+    sync_lock_release(flags)
+}
+
+// --- IRQ-safe variant + try-lock timeout (T23) -------------------------------
+// mutex_lock_irq saves flags and disables interrupts before a
+// pause-only acquire (never yields: sched_yield from dispatch
+// context would re-enter the timer path). CAUTION: if the lock is
+// held by the interrupted thread on the same CPU this spins forever
+// (the holder cannot run with IF=0) — from IRQ context prefer
+// mutex_try_lock_timeout with a small bound, or try_lock, when the
+// holder might be the interrupted context. Recursive lock_irq is
+// refused like mutex_lock (flags still returned; a matching
+// unlock_irq then releases the outer hold).
+
+view act mutex_lock_irq(lock: @u64) -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    let token: u64 = mutex_owner_token()
+    if token != ((0 as u64) - (1 as u64)) and volatile_read(lock) == token {
+        mutex_note_violation("[mutex] recursive lock_irq\r\n")
+        return flags
+    }
+    loop mutex_cas_try(lock, token) == false {
+        asm("pause" ::: "memory")
+    }
+    return flags
+}
+
+view act mutex_unlock_irq(lock: @u64, flags: u64) -> bool {
+    let ok: bool = mutex_unlock(lock)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+    return ok
+}
+
+// Try-lock with a tick deadline: spins/yields until acquired or
+// timeout_ticks scheduler ticks elapse (also spin-capped so a
+// frozen tick source cannot hang the caller). Returns false on
+// timeout (lock unchanged) or recursive attempt (violation).
+view act mutex_try_lock_timeout(lock: @u64, timeout_ticks: u64) -> bool {
+    let token: u64 = mutex_owner_token()
+    if token != ((0 as u64) - (1 as u64)) and volatile_read(lock) == token {
+        mutex_note_violation("[mutex] recursive try_lock_timeout\r\n")
+        return false
+    }
+    let cpu: u64 = lapic_id()
+    let start: u64 = volatile_read(sched_tick_ptr(cpu))
+    mut spins: u64 = 0 as u64
+    mut ok: bool = false
+    loop ok == false {
+        if mutex_cas_try(lock, token) {
+            ok = true
+        } else if volatile_read(sched_tick_ptr(cpu)) - start >= timeout_ticks {
+            return false
+        } else if spins > (10000000 as u64) {
+            return false
+        } else {
+            if spins < (1000 as u64) {
+                asm("pause" ::: "memory")
+            } else {
+                sched_yield()
+            }
+            spins += 1
+        }
+    }
+    return true
+}

@@ -1,0 +1,35 @@
+// user_fork.vl — COW fork user program (ROADMAP T54).
+//
+// Parent establishes a present RW heap page + globals, forks.
+// Child writes both (must COW-copy), exits 7. Parent waitpids
+// and verifies its copies are untouched (111 / 444 / heap
+// pattern), proving copy-on-write in both directions. Exits
+// 150 (151..154 per failing check).
+use "userlib.vl"
+
+mut g_val: u64 = 111 as u64
+mut g_val2: u64 = 444 as u64
+
+act _start() -> void {
+    mut stbuf: [1]u64
+    let base: u64 = sys_brk(0 as u64)
+    check(base != ((0 as u64) - (1 as u64)), 151 as u64)
+    check(sys_brk(base + (4096 as u64)) == base + (4096 as u64), 151 as u64)
+    volatile_write(base as @u64, 0xABCD as u64)
+    let pid: u64 = sys_fork()
+    if pid == (0 as u64) {
+        g_val = 222 as u64
+        g_val2 = 555 as u64
+        volatile_write(base as @u64, 0x9999 as u64)
+        sys_exit(7 as u64)
+    }
+    check(pid != ((0 as u64) - (1 as u64)), 151 as u64)
+    let w: u64 = sys_waitpid(pid, @stbuf[0], 0 as u64)
+    check(w == pid, 152 as u64)
+    check((stbuf[0] >> (8 as u64)) == (7 as u64), 152 as u64)
+    check(g_val == (111 as u64), 153 as u64)
+    check(g_val2 == (444 as u64), 153 as u64)
+    check(volatile_read(base as @u64) == (0xABCD as u64), 154 as u64)
+    user_puts("user_fork ok\n")
+    sys_exit(150 as u64)
+}

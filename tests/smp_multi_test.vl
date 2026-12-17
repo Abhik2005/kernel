@@ -1,0 +1,166 @@
+// smp_multi_test.vl — multi-AP startup test (ROADMAP T7/gap 9.1).
+//
+// QEMU -smp 3. The BSP starts APs 1 and 2 SEQUENTIALLY, each from
+// its own trampoline page (0x7000 / 0x8000), its own stack (from
+// ap_stacks), with TARGETED INIT/SIPI (dest field = APIC id, so
+// already-online APs are not reset by broadcast INIT). Each AP
+// flags its online slot; the BSP polls flags before starting the
+// next AP (serializing slot patching). APs then free-run counting
+// laps on their own stacks with interrupts off.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act ap_blob_start() -> void
+extern act ap_blob_end() -> void
+extern act ap_blob8k_start() -> void
+extern act ap_blob8k_end() -> void
+extern act ap_stacks_base() -> u64
+extern act ap_online_flags_base() -> u64
+extern act tss1_base() -> u64
+
+mut g_ap_count: u64 = 0 as u64
+mut g_count_main: u64 = 0 as u64
+
+data IdtrPacked #packed {
+    limit: u16
+    base: u64
+}
+
+act smp_read_idtr(dst: @IdtrPacked) -> void {
+    asm("sidt (%0)" : : "r"(dst) : "memory")
+}
+
+act smp_read_cr3() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr3, %0" : "=r"(v))
+    return v
+}
+
+act smp_icr_to(dest_id: u32, lo: u32) -> void {
+    volatile_write(0xFEE00310 as @u32, dest_id << (24 as u32))
+    volatile_write(0xFEE00300 as @u32, lo)
+}
+
+act smp_delay(n: u64) -> void {
+    mut i: u64 = 0 as u64
+    mut sink: u64 = 0 as u64
+    loop i < n {
+        sink = volatile_read(@g_ap_count)
+        i += 1
+    }
+    loop sink == (0 as u64) and i < (0 as u64) {
+    }
+}
+
+act ap_main() -> void {
+    let id: u64 = lapic_id()
+    serial_write("[ap] online lapic_id=")
+    klog_dec("", id)
+    volatile_write((ap_online_flags_base() + id * (8 as u64)) as @u64, 1 as u64)
+    g_ap_count = 1 as u64
+    if apic_enable() == false {
+        serial_write("[ap] FAIL apic_enable\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    mut c: u64 = 0 as u64
+    loop {
+        c += 1
+        if c % (50000000 as u64) == (0 as u64) {
+            klog_dec("[ap] laps=", c)
+            serial_write(" cpu=")
+            klog_dec("", id)
+        }
+    }
+}
+
+act blob_range(k: u64) -> u64 {
+    if k == (0 as u64) {
+        let s: act() -> void = ap_blob_start
+        return s as u64
+    }
+    let s2: act() -> void = ap_blob8k_start
+    return s2 as u64
+}
+
+act blob_len(k: u64) -> u64 {
+    if k == (0 as u64) {
+        let s: act() -> void = ap_blob_start
+        let e: act() -> void = ap_blob_end
+        return (e as u64) - (s as u64)
+    }
+    let s2: act() -> void = ap_blob8k_start
+    let e2: act() -> void = ap_blob8k_end
+    return (e2 as u64) - (s2 as u64)
+}
+
+act start_ap(k: u64, page: u64, target_id: u32) -> bool {
+    let src: u64 = blob_range(k)
+    let len: u64 = blob_len(k)
+    mut i: u64 = 0 as u64
+    loop i < len {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((page + i) as @u8, byte)
+        i += 1
+    }
+    let am: act() -> void = ap_main
+    volatile_write((page + (0x1F8 as u64)) as @u64, am as u64)
+    volatile_write((page + (0x200 as u64)) as @u64, smp_read_cr3())
+    let stack_top: u64 = ap_stacks_base() + (k + (1 as u64)) * (16384 as u64)
+    volatile_write((page + (0x208 as u64)) as @u64, stack_top)
+    mut idtr: IdtrPacked = IdtrPacked{ limit: 0 as u16, base: 0 as u64 }
+    smp_read_idtr(@idtr)
+    volatile_write((page + (0x210 as u64)) as @u64, idt_copy_base(target_id as u64))
+    volatile_write((page + (0x218 as u64)) as @u64, idtr.limit as u64)
+    volatile_write((page + (0x220 as u64)) as @u64, tss1_base())
+    sched_ap_gdt_slot(page, target_id as u64)
+    asm("" ::: "memory")
+    smp_icr_to(target_id, 0xC500 as u32)
+    smp_delay(2000000 as u64)
+    let vector: u32 = (page >> (12 as u64)) as u32
+    smp_icr_to(target_id, (0x600 as u32) | vector)
+    smp_delay(2000000 as u64)
+    smp_icr_to(target_id, (0x600 as u32) | vector)
+    mut polls: u64 = 0 as u64
+    loop polls < (2000 as u64) and volatile_read((ap_online_flags_base() + (target_id as u64) * (8 as u64)) as @u64) == (0 as u64) {
+        smp_delay(200000 as u64)
+        polls += 1
+    }
+    return volatile_read((ap_online_flags_base() + (target_id as u64) * (8 as u64)) as @u64) != (0 as u64)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo SMP multi-AP test (T7) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[smp] FAIL: APIC required for INIT/SIPI\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let ok1: bool = start_ap(0 as u64, 0x7000 as u64, 1 as u32)
+    let ok2: bool = start_ap(1 as u64, 0x8000 as u64, 2 as u32)
+    // T71: with 4+ CPUs present, bring up AP2 (lapic 3) too.
+    mut ok3: bool = true
+    if acpi_cpu_count() >= (4 as u64) {
+        ok3 = start_ap(2 as u64, 0x9000 as u64, 3 as u32)
+    }
+    if ok1 and ok2 and ok3 {
+        serial_write("[bsp] all APs online\r\n")
+    } else {
+        serial_write("[smp] FAIL: an AP did not come online\r\n")
+    }
+    asm("sti")
+    loop {
+        g_count_main += 1
+        if g_count_main % (2000000 as u64) == (0 as u64) {
+            klog_dec("[bsp] laps=", g_count_main)
+        }
+    }
+}

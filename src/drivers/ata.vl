@@ -1,0 +1,360 @@
+// ata.vl — primary-bus IDE PIO driver, master device (ROADMAP M5).
+//
+// PIO with polling data waits; IRQ14 is unmasked at the device and
+// redirected via IOAPIC in APIC mode (T17; acked/counted in
+// ata_irq_ack, data path still polls DRQ): IDENTIFY DEVICE (0xEC),
+// READ/WRITE SECTORS with multi-sector chunks (T34), master/slave
+// via g_ata_slave (ata_set_slave), and LBA48 (0x24) where IDENTIFY
+// advertises it (ata_read_bytes48, 28-bit fallback below 2^28).
+// Reads are accumulated into a wrapping u16 sum checksum by callers
+// via ata_read_checksum; ata_read_word reads one word by index for
+// spot checks (e.g. MBR signature word 255 == 0xAA55). Returns 0 /
+// false when no device answers (floating bus reads back 0xFF).
+use "serial.vl"
+use "pci.vl"
+
+// --- Status polling ----------------------------------------------------------
+
+act ata_wait_bsy() -> bool {
+    mut guard: u64 = 0 as u64
+    loop guard < (1000000 as u64) {
+        let st: u8 = inb(0x1F7 as u16)
+        if (st & (0x80 as u8)) == (0 as u8) {
+            return true
+        }
+        guard += 1
+    }
+    return false
+}
+
+act ata_wait_drq() -> bool {
+    mut guard: u64 = 0 as u64
+    loop guard < (1000000 as u64) {
+        let st: u8 = inb(0x1F7 as u16)
+        if (st & (0x80 as u8)) != (0 as u8) {
+            guard += 1
+        } else if (st & (0x08 as u8)) != (0 as u8) {
+            return true
+        } else if (st & (0x21 as u8)) != (0 as u8) {
+            return false
+        } else {
+            guard += 1
+        }
+    }
+    return false
+}
+
+mut g_ata_slave: bool = false
+mut g_ata_lba48: i64 = -1 as i64
+mut g_ata_sectors: u64 = 0 as u64
+
+act ata_drive_bits() -> u32 {
+    if g_ata_slave {
+        return 0xF0 as u32
+    }
+    return 0xE0 as u32
+}
+
+act ata_select() -> void {
+    outb(0x1F6 as u16, ata_drive_bits() as u8)
+}
+
+view act ata_set_slave(slave_on: bool) -> void {
+    g_ata_slave = slave_on
+    g_ata_lba48 = -1 as i64
+    g_ata_sectors = 0 as u64
+    ata_select()
+}
+
+view act ata_is_slave() -> bool {
+    return g_ata_slave
+}
+
+// --- IRQ14 (T17): enabled only on the APIC path (apic_enable) ---------------
+
+mut g_ata_irq_count: u64 = 0 as u64
+
+view act ata_enable_irqs() -> void {
+    // Device control (0x3F6): nIEN=0 enables INTRQ. No SRST (bit2=0).
+    outb(0x3F6 as u16, 0x00 as u8)
+}
+
+view act ata_irq_ack() -> void {
+    // Reading the status register clears the pending interrupt.
+    let st: u8 = inb(0x1F7 as u16)
+    if st != (0xFF as u8) {
+        g_ata_irq_count += 1
+    }
+}
+
+view act ata_irq_count() -> u64 {
+    return g_ata_irq_count
+}
+
+// --- IDENTIFY ------------------------------------------------------------------
+
+view act ata_identify() -> bool {
+    let floating: u8 = inb(0x1F7 as u16)
+    if floating == (0xFF as u8) {
+        return false
+    }
+    ata_select()
+    outb(0x1F2 as u16, 0 as u8)
+    outb(0x1F3 as u16, 0 as u8)
+    outb(0x1F4 as u16, 0 as u8)
+    outb(0x1F5 as u16, 0 as u8)
+    outb(0x1F7 as u16, 0xEC as u8)
+    if ata_wait_bsy() == false {
+        return false
+    }
+    if inb(0x1F3 as u16) != (0 as u8) or inb(0x1F4 as u16) != (0 as u8) {
+        return false
+    }
+    if ata_wait_drq() == false {
+        return false
+    }
+    mut sink: u64 = 0 as u64
+    mut w60: u64 = 0 as u64
+    mut w61: u64 = 0 as u64
+    mut w83: u64 = 0 as u64
+    mut w100: u64 = 0 as u64
+    mut w101: u64 = 0 as u64
+    mut w102: u64 = 0 as u64
+    mut w103: u64 = 0 as u64
+    mut i: i32 = 0
+    loop i < 256 {
+        let w: u16 = inw(0x1F0 as u16)
+        sink += w as u64
+        if i == 100 {
+            w100 = w as u64
+        }
+        if i == 101 {
+            w101 = w as u64
+        }
+        if i == 102 {
+            w102 = w as u64
+        }
+        if i == 103 {
+            w103 = w as u64
+        }
+        if i == 60 {
+            w60 = w as u64
+        }
+        if i == 61 {
+            w61 = w as u64
+        }
+        if i == 83 {
+            w83 = w as u64
+        }
+        i += 1
+    }
+    if (w83 & (1024 as u64)) != (0 as u64) {
+        g_ata_lba48 = 1 as i64
+        g_ata_sectors = w100 | (w101 << (16 as u64)) | (w102 << (32 as u64)) | (w103 << (48 as u64))
+    } else {
+        g_ata_lba48 = 0 as i64
+        g_ata_sectors = w60 | ((w61 & (0xFFF as u64)) << (16 as u64))
+    }
+    return true
+}
+
+// --- READ SECTORS (0x20) -------------------------------------------------------
+// Reads count sectors starting at lba (count 1..255 per call chunk is
+// handled by looping single-sector commands here for simplicity and
+// correctness). Returns wrapping sum of all u16 words read.
+view act ata_read_checksum(lba: u32, count: u32) -> u32 {
+    mut sum: u32 = 0 as u32
+    mut done: u32 = 0 as u32
+    loop done < count {
+        let cur: u32 = lba + done
+        ata_select()
+        outb(0x1F2 as u16, 1 as u8)
+        outb(0x1F3 as u16, (cur & (0xFF as u32)) as u8)
+        outb(0x1F4 as u16, ((cur >> (8 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F5 as u16, ((cur >> (16 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F6 as u16, (ata_drive_bits() | ((cur >> (24 as u32)) & (0xF as u32))) as u8)
+        outb(0x1F7 as u16, 0x20 as u8)
+        if ata_wait_drq() == false {
+            serial_write("[ata] read DRQ timeout\r\n")
+            return sum
+        }
+        mut i: i32 = 0
+        loop i < 256 {
+            let w: u16 = inw(0x1F0 as u16)
+            sum = sum + (w as u32)
+            i += 1
+        }
+        done += 1
+    }
+    return sum
+}
+
+// Read nbytes (rounded up to whole sectors) from lba into the
+// identity-mapped buffer at dst_va (used by elfload.vl with a PMM
+// contiguous buffer). Multi-sector chunks of <=256 sectors per
+// READ command (T34). False on DRQ timeout.
+view act ata_read_bytes(lba: u32, dst_va: u64, nbytes: u32) -> bool {
+    mut done_bytes: u32 = 0 as u32
+    loop done_bytes < nbytes {
+        let cur: u32 = lba + (done_bytes / (512 as u32))
+        let remain_secs: u32 = ((nbytes - done_bytes) + (511 as u32)) / (512 as u32)
+        mut chunk: u32 = remain_secs
+        if chunk > (256 as u32) {
+            chunk = 256 as u32
+        }
+        ata_select()
+        outb(0x1F2 as u16, (chunk & (0xFF as u32)) as u8)
+        outb(0x1F3 as u16, (cur & (0xFF as u32)) as u8)
+        outb(0x1F4 as u16, ((cur >> (8 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F5 as u16, ((cur >> (16 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F6 as u16, (ata_drive_bits() | ((cur >> (24 as u32)) & (0xF as u32))) as u8)
+        outb(0x1F7 as u16, 0x20 as u8)
+        mut s: u32 = 0 as u32
+        loop s < chunk {
+            if ata_wait_drq() == false {
+                serial_write("[ata] read_bytes DRQ timeout\r\n")
+                return false
+            }
+            mut i: u32 = 0 as u32
+            loop i < (256 as u32) {
+                let w: u16 = inw(0x1F0 as u16)
+                volatile_write((dst_va + (done_bytes as u64) + (s as u64) * (512 as u64) + (i as u64) * (2 as u64)) as @u16, w)
+                i += 1
+            }
+            s += 1
+        }
+        done_bytes += chunk * (512 as u32)
+    }
+    return true
+}
+
+// Write nbytes (rounded up to whole sectors) from src_va to lba.
+// False on DRQ timeout. Used by the VFS writeback path (M23).
+view act ata_write_bytes(lba: u32, src_va: u64, nbytes: u32) -> bool {
+    mut done_bytes: u32 = 0 as u32
+    loop done_bytes < nbytes {
+        let cur: u32 = lba + (done_bytes / (512 as u32))
+        let remain_secs: u32 = ((nbytes - done_bytes) + (511 as u32)) / (512 as u32)
+        mut chunk: u32 = remain_secs
+        if chunk > (256 as u32) {
+            chunk = 256 as u32
+        }
+        if ata_wait_bsy() == false {
+            return false
+        }
+        ata_select()
+        outb(0x1F2 as u16, (chunk & (0xFF as u32)) as u8)
+        outb(0x1F3 as u16, (cur & (0xFF as u32)) as u8)
+        outb(0x1F4 as u16, ((cur >> (8 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F5 as u16, ((cur >> (16 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F6 as u16, (ata_drive_bits() | ((cur >> (24 as u32)) & (0xF as u32))) as u8)
+        outb(0x1F7 as u16, 0x30 as u8)
+        mut s: u32 = 0 as u32
+        loop s < chunk {
+            if ata_wait_drq() == false {
+                serial_write("[ata] write DRQ timeout\r\n")
+                return false
+            }
+            mut i: u32 = 0 as u32
+            loop i < (256 as u32) {
+                let w: u16 = volatile_read((src_va + (done_bytes as u64) + (s as u64) * (512 as u64) + (i as u64) * (2 as u64)) as @u16)
+                outw(0x1F0 as u16, w)
+                i += 1
+            }
+            s += 1
+        }
+        if ata_wait_bsy() == false {
+            return false
+        }
+        done_bytes += chunk * (512 as u32)
+    }
+    return true
+}
+
+// Read a single word (0..255) within sector lba; 0xFFFF on error/absent.
+view act ata_read_word(lba: u32, word_idx: u32) -> u16 {
+    ata_select()
+    outb(0x1F2 as u16, 1 as u8)
+    outb(0x1F3 as u16, (lba & (0xFF as u32)) as u8)
+    outb(0x1F4 as u16, ((lba >> (8 as u32)) & (0xFF as u32)) as u8)
+    outb(0x1F5 as u16, ((lba >> (16 as u32)) & (0xFF as u32)) as u8)
+    outb(0x1F6 as u16, (ata_drive_bits() | ((lba >> (24 as u32)) & (0xF as u32))) as u8)
+    outb(0x1F7 as u16, 0x20 as u8)
+    if ata_wait_drq() == false {
+        return 0xFFFF as u16
+    }
+    mut result: u16 = 0 as u16
+    mut i: u32 = 0 as u32
+    loop i < (256 as u32) {
+        let w: u16 = inw(0x1F0 as u16)
+        if i == word_idx {
+            result = w
+        }
+        i += 1
+    }
+    return result
+}
+
+// --- LBA48 (T34): READ SECTORS EXT (0x24) --------------------------------------
+
+view act ata_supports_lba48() -> bool {
+    if g_ata_lba48 < (0 as i64) {
+        ata_identify()
+    }
+    return g_ata_lba48 > (0 as i64)
+}
+
+view act ata_total_sectors() -> u64 {
+    if g_ata_sectors == (0 as u64) {
+        ata_identify()
+    }
+    return g_ata_sectors
+}
+
+// 48-bit LBA read (multi-sector chunks of <=256). Falls back to the
+// 28-bit path below 2^28 sectors when the device lacks LBA48, and
+// fails cleanly (false) beyond media / without support.
+view act ata_read_bytes48(lba: u64, dst_va: u64, nbytes: u32) -> bool {
+    if ata_supports_lba48() == false {
+        if lba < (268435456 as u64) {
+            return ata_read_bytes(lba as u32, dst_va, nbytes)
+        }
+        return false
+    }
+    mut done_bytes: u32 = 0 as u32
+    loop done_bytes < nbytes {
+        let cur: u64 = lba + ((done_bytes / (512 as u32)) as u64)
+        let remain_secs: u32 = ((nbytes - done_bytes) + (511 as u32)) / (512 as u32)
+        mut chunk: u32 = remain_secs
+        if chunk > (256 as u32) {
+            chunk = 256 as u32
+        }
+        ata_select()
+        outb(0x1F2 as u16, ((chunk >> (8 as u32)) & (0xFF as u32)) as u8)
+        outb(0x1F3 as u16, ((cur >> (16 as u64)) & (0xFF as u64)) as u8)
+        outb(0x1F4 as u16, ((cur >> (24 as u64)) & (0xFF as u64)) as u8)
+        outb(0x1F5 as u16, ((cur >> (32 as u64)) & (0xFF as u64)) as u8)
+        outb(0x1F2 as u16, (chunk & (0xFF as u32)) as u8)
+        outb(0x1F3 as u16, (cur & (0xFF as u64)) as u8)
+        outb(0x1F4 as u16, ((cur >> (8 as u64)) & (0xFF as u64)) as u8)
+        outb(0x1F5 as u16, ((cur >> (40 as u64)) & (0xFF as u64)) as u8)
+        outb(0x1F6 as u16, (ata_drive_bits() | (((cur >> (24 as u64)) & (0xF as u64)) as u32)) as u8)
+        outb(0x1F7 as u16, 0x24 as u8)
+        mut s: u32 = 0 as u32
+        loop s < chunk {
+            if ata_wait_drq() == false {
+                serial_write("[ata] read48 DRQ timeout\r\n")
+                return false
+            }
+            mut i: u32 = 0 as u32
+            loop i < (256 as u32) {
+                let w: u16 = inw(0x1F0 as u16)
+                volatile_write((dst_va + (done_bytes as u64) + (s as u64) * (512 as u64) + (i as u64) * (2 as u64)) as @u16, w)
+                i += 1
+            }
+            s += 1
+        }
+        done_bytes += chunk * (512 as u32)
+    }
+    return true
+}

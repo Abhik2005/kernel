@@ -1,0 +1,118 @@
+// smp_test.vl — SMP application-processor startup test (ROADMAP M13).
+//
+// Run with QEMU -smp 2 (or more). The BSP copies the trampoline blob
+// (ap_blob.S via ap_trampoline.S) to physical 0x7000, patches its
+// entry/CR3/stack slots, sends INIT + SIPI through the LAPIC ICR,
+// and polls g_ap_count. The AP transitions real->protected->long on
+// the shared (identity) page tables, lands in ap_main on its own
+// stack with interrupts off (its LAPIC timer stays masked), signals
+// g_ap_count=1, and counts laps. BSP confirms "[bsp] AP online".
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act ap_blob_start() -> void
+extern act ap_blob_end() -> void
+extern act ap_stack_top() -> void
+
+mut g_ap_count: u64 = 0 as u64
+
+act smp_read_cr3() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr3, %0" : "=r"(v))
+    return v
+}
+
+act smp_icr_write(lo: u32) -> void {
+    volatile_write(0xFEE00310 as @u32, 0 as u32)
+    volatile_write(0xFEE00300 as @u32, lo)
+}
+
+act smp_delay(n: u64) -> void {
+    // Volatile RAM reads (NOT LAPIC MMIO — those take microseconds
+    // each under TCG and would stretch a 5M loop to minutes).
+    mut i: u64 = 0 as u64
+    mut sink: u64 = 0 as u64
+    loop i < n {
+        sink = volatile_read(@g_ap_count)
+        i += 1
+    }
+    loop sink == (0 as u64) and i < (0 as u64) {
+    }
+}
+
+act ap_main() -> void {
+    let id: u64 = (volatile_read(0xFEE00020 as @u32) >> (24 as u32)) as u64
+    serial_write("[ap] online lapic_id=")
+    klog_dec("", id)
+    g_ap_count = 1 as u64
+    mut c: u64 = 0 as u64
+    loop {
+        c += 1
+        if c % (50000000 as u64) == (0 as u64) {
+            klog_dec("[ap] laps=", c)
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo SMP test (M13) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[smp] FAIL: APIC required for INIT/SIPI\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    // Copy trampoline blob to physical 0x7000
+    let bs: act() -> void = ap_blob_start
+    let be: act() -> void = ap_blob_end
+    let src: u64 = bs as u64
+    let blob_len: u64 = (be as u64) - src
+    klog_hex64("[smp] trampoline bytes=", blob_len)
+    mut i: u64 = 0 as u64
+    loop i < blob_len {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((0x7000 as u64 + i) as @u8, byte)
+        i += 1
+    }
+    // Patch slots: entry @0x71F8, CR3 @0x7200, stack_top @0x7208
+    let am: act() -> void = ap_main
+    volatile_write(0x71F8 as @u64, am as u64)
+    volatile_write(0x7200 as @u64, smp_read_cr3())
+    let st: act() -> void = ap_stack_top
+    volatile_write(0x7208 as @u64, st as u64)
+    volatile_write(0x7210 as @u64, idt_copy_base(1 as u64))
+    volatile_write(0x7218 as @u64, 4095 as u64)
+    sched_ap_gdt_slot(0x7000 as u64, 1 as u64)
+    asm("" ::: "memory")
+
+    // INIT: dest shorthand 11b = all excluding self (3<<18),
+    // level+trigger (bits 14-15), delivery mode 5 (INIT) -> 0xCC500.
+    // (2<<18 would be all INCLUDING self and resets the BSP.)
+    smp_icr_write(0xCC500 as u32)
+    smp_delay(2000000 as u64)
+    // SIPI x2: delivery mode 6 (startup), vector 7 (page 0x7000).
+    smp_icr_write(0xC0607 as u32)
+    smp_delay(2000000 as u64)
+    smp_icr_write(0xC0607 as u32)
+
+    mut polls: u64 = 0 as u64
+    loop polls < (200 as u64) and g_ap_count == (0 as u64) {
+        smp_delay(200000 as u64)
+        polls += 1
+    }
+    if g_ap_count != (0 as u64) {
+        serial_write("[bsp] AP online confirmed\r\n")
+    } else {
+        serial_write("[smp] FAIL: AP did not come online\r\n")
+    }
+    asm("sti")
+    loop {
+        asm("hlt")
+    }
+}

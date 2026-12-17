@@ -1,0 +1,151 @@
+// fuzz_test.vl — malformed-ELF rejection test (ROADMAP T58).
+//
+// Phase A: hand-craft ELF buffers in a heap page and verify the
+// loader rejects each malformation (and accepts a minimal valid
+// control). Phase B: launch USER_O.ELF which probes bad user
+// pointers through the syscall ABI (all must fail EFAULT).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act zero_buf(buf: u64, n: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((buf + i) as @u8, 0 as u8)
+        i += 1
+    }
+}
+
+// Minimal valid ET_EXEC skeleton; kind selects one mutation:
+// 0=valid, 1=bad magic, 2=ET_REL, 3=phoff beyond EOF,
+// 4=filesz>memsz, 5=huge memsz, 6=W+X, 7=entry outside,
+// 8=overlap (second PT_LOAD at same VA).
+act mkelf(buf: u64, kind: u64) -> void {
+    volatile_write(buf as @u8, 0x7F as u8)
+    volatile_write((buf + (1 as u64)) as @u8, 69 as u8)
+    volatile_write((buf + (2 as u64)) as @u8, 76 as u8)
+    volatile_write((buf + (3 as u64)) as @u8, 70 as u8)
+    volatile_write((buf + (4 as u64)) as @u8, 2 as u8)
+    volatile_write((buf + (5 as u64)) as @u8, 1 as u8)
+    volatile_write((buf + (6 as u64)) as @u8, 1 as u8)
+    volatile_write((buf + (16 as u64)) as @u16, 2 as u16)
+    volatile_write((buf + (18 as u64)) as @u16, 62 as u16)
+    volatile_write((buf + (20 as u64)) as @u32, 1 as u32)
+    volatile_write((buf + (24 as u64)) as @u64, 536870912 as u64)
+    volatile_write((buf + (32 as u64)) as @u64, 64 as u64)
+    volatile_write((buf + (52 as u64)) as @u16, 64 as u16)
+    volatile_write((buf + (54 as u64)) as @u16, 56 as u16)
+    volatile_write((buf + (56 as u64)) as @u16, 1 as u16)
+    let ph: u64 = buf + (64 as u64)
+    volatile_write(ph as @u32, 1 as u32)
+    volatile_write((ph + (4 as u64)) as @u32, 5 as u32)
+    volatile_write((ph + (8 as u64)) as @u64, 4096 as u64)
+    volatile_write((ph + (16 as u64)) as @u64, 536870912 as u64)
+    volatile_write((ph + (24 as u64)) as @u64, 536870912 as u64)
+    volatile_write((ph + (32 as u64)) as @u64, 16 as u64)
+    volatile_write((ph + (40 as u64)) as @u64, 16 as u64)
+    volatile_write((ph + (48 as u64)) as @u64, 4096 as u64)
+    volatile_write((buf + (4096 as u64)) as @u8, 0xF4 as u8)
+    if kind == (1 as u64) {
+        volatile_write(buf as @u8, 0 as u8)
+    } else if kind == (2 as u64) {
+        volatile_write((buf + (16 as u64)) as @u16, 1 as u16)
+    } else if kind == (3 as u64) {
+        volatile_write((buf + (32 as u64)) as @u64, 100000 as u64)
+    } else if kind == (4 as u64) {
+        volatile_write((ph + (32 as u64)) as @u64, 32 as u64)
+    } else if kind == (5 as u64) {
+        volatile_write((ph + (40 as u64)) as @u64, 536870912 as u64)
+    } else if kind == (6 as u64) {
+        volatile_write((ph + (4 as u64)) as @u32, 7 as u32)
+    } else if kind == (7 as u64) {
+        volatile_write((buf + (24 as u64)) as @u64, 536875008 as u64)
+    } else if kind == (8 as u64) {
+        volatile_write((buf + (56 as u64)) as @u16, 2 as u16)
+        let ph2: u64 = buf + (120 as u64)
+        volatile_write(ph2 as @u32, 1 as u32)
+        volatile_write((ph2 + (4 as u64)) as @u32, 6 as u32)
+        volatile_write((ph2 + (8 as u64)) as @u64, 4096 as u64)
+        volatile_write((ph2 + (16 as u64)) as @u64, 536870912 as u64)
+        volatile_write((ph2 + (24 as u64)) as @u64, 536870912 as u64)
+        volatile_write((ph2 + (32 as u64)) as @u64, 16 as u64)
+        volatile_write((ph2 + (40 as u64)) as @u64, 16 as u64)
+        volatile_write((ph2 + (48 as u64)) as @u64, 4096 as u64)
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo fuzz/negative test (T58) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    let buf: u64 = heap_alloc(8192 as u64)
+    if buf == (0 as u64) {
+        ok = false
+    }
+    zero_buf(buf, 8192 as u64)
+    mkelf(buf, 0 as u64)
+    let okc: bool = elf_try_load_buf(buf, 8192 as u64)
+    klog_dec("[fuzz] control valid ok=", bool2u64(okc))
+    if okc == false {
+        ok = false
+    }
+    mut kind: u64 = 1 as u64
+    loop kind <= (8 as u64) {
+        zero_buf(buf, 8192 as u64)
+        mkelf(buf, kind)
+        let rej: bool = elf_try_load_buf(buf, 8192 as u64) == false
+        klog_dec("[fuzz] case rejected ok=", bool2u64(rej))
+        if rej == false {
+            ok = false
+        }
+        kind += 1
+    }
+    // Truncated buffer (smaller than an ELF header).
+    zero_buf(buf, 8192 as u64)
+    mkelf(buf, 0 as u64)
+    let rej_t: bool = elf_try_load_buf(buf, 32 as u64) == false
+    klog_dec("[fuzz] truncated rejected ok=", bool2u64(rej_t))
+    if rej_t == false {
+        ok = false
+    }
+    // Phase B: bad user pointers via syscalls (USER_O).
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let st: i64 = launcher_exec_wait("USER_O.ELF", "USER_O.ELF", "", 0 as u64)
+    let okb: bool = st >= (0 as i64) and ((st as u64) >> (8 as u64)) == (140 as u64)
+    klog_dec("[fuzz] USER_O status=", st as u64)
+    klog_dec("[fuzz] badptr ok=", bool2u64(okb))
+    if okb == false {
+        ok = false
+    }
+    klog_dec("[fuzz] test ok=", bool2u64(ok))
+    serial_write("[fuzz] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

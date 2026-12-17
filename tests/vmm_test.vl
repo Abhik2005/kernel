@@ -1,0 +1,89 @@
+// vmm_test.vl — 4 KiB paging test (ROADMAP M4).
+//
+// Separate ELF (own kmain): installs CPU tables + PMM, then
+//   1. maps a fresh PMM page at 0x201000 — inside a boot 2 MiB PS
+//      entry, exercising split_ps (write/readback via the VA),
+//   2. maps another page at 0x60000000 (beyond the 1 GiB identity
+//      map, exercising new PDPT/PD/PT allocation), remaps the VA to
+//      a third page and verifies the old page's contents via phys,
+//   3. unmaps 0x60000000 and deliberately reads it — expected #PF
+//      dump (vec=14, cr2=0x60000000 via IST2) and halt.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+
+act test_fail(msg: string) -> void {
+    asm("cli")
+    serial_write(msg)
+    loop {
+        asm("hlt")
+    }
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VMM test (M4) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    klog_dec("[vmm] free pages before=", pmm_free_count())
+
+    // 1. Split-PS mapping inside the identity 2 MiB region
+    let pa: u64 = pmm_alloc_page()
+    if pa == (0 as u64) {
+        test_fail("[vmm] FAIL: pmm_alloc_page returned 0\r\n")
+    }
+    klog_hex64("[vmm] split-test pa=", pa)
+    let ok1: bool = vmm_map(0x201000 as u64, pa, 3 as u64)
+    if ok1 == false {
+        test_fail("[vmm] FAIL: vmm_map split returned false\r\n")
+    }
+    volatile_write((0x201000 as u64) as @u32, 0x0BADF00D as u32)
+    let back1: u32 = volatile_read((0x201000 as u64) as @u32)
+    klog_dec("[vmm] split map write/readback ok=", bool2u64(back1 == (0x0BADF00D as u32)))
+
+    // 2. Fresh mapping beyond identity range + remap
+    let pa2: u64 = pmm_alloc_page()
+    let va: u64 = 0x60000000 as u64
+    let ok2: bool = vmm_map(va, pa2, 3 as u64)
+    if ok2 == false {
+        test_fail("[vmm] FAIL: vmm_map high va returned false\r\n")
+    }
+    volatile_write(va as @u32, 0x11111111 as u32)
+    let pa3: u64 = pmm_alloc_page()
+    let ok3: bool = vmm_map(va, pa3, 3 as u64)
+    if ok3 == false {
+        test_fail("[vmm] FAIL: vmm_map remap returned false\r\n")
+    }
+    volatile_write(va as @u32, 0x22222222 as u32)
+    let via_va: u32 = volatile_read(va as @u32)
+    let via_pa2: u32 = volatile_read(pa2 as @u32)
+    let via_pa3: u32 = volatile_read(pa3 as @u32)
+    klog_dec("[vmm] remap va==pa3 ok=", bool2u64(via_va == (0x22222222 as u32)))
+    klog_dec("[vmm] remap pa2 preserved ok=", bool2u64(via_pa2 == (0x11111111 as u32)))
+    klog_dec("[vmm] remap pa3 new data ok=", bool2u64(via_pa3 == (0x22222222 as u32)))
+
+    // 3. Unmap, then expect #PF (dumped by isr_dispatch on IST2)
+    let ok4: bool = vmm_unmap(va)
+    klog_dec("[vmm] unmap ok=", bool2u64(ok4))
+    serial_write("[vmm test] reading unmapped va -> expect #PF\r\n")
+    let boom: u32 = volatile_read(va as @u32)
+    serial_write("[vmm] UNREACHABLE read returned ")
+    klog_hex64("", boom as u64)
+
+    loop {
+        asm("hlt")
+    }
+}

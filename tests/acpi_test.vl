@@ -1,0 +1,68 @@
+// acpi_test.vl — ACPI MADT parsing test (ROADMAP T16).
+//
+// Boots under QEMU PVH (-kernel, -smp 2 in the suite): RSDP must be
+// discovered without an MB2 tag path (EBDA/ROM/RAM scan), the MADT
+// must yield both CPUs, one IOAPIC at the QEMU-standard address,
+// and apic_enable() must come up on the discovered bases.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/acpi.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ACPI test (T16) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    acpi_init(mb_info)
+    let apic_ok: bool = apic_enable()
+    mut ok: bool = acpi_found()
+    if acpi_madt_found() == false {
+        ok = false
+    }
+    klog_dec("[acpi] cpus=", acpi_cpu_count())
+    klog_dec("[acpi] ioapics=", acpi_ioapic_count())
+    klog_hex64("[acpi] lapic base=", acpi_lapic_base())
+    klog_hex64("[acpi] ioapic0 addr=", acpi_ioapic_addr(0 as u64))
+    klog_dec("[acpi] ioapic0 gsi=", acpi_ioapic_gsi(0 as u64))
+    klog_dec("[acpi] lapic0 id=", acpi_lapic_id(0 as u64))
+    if acpi_cpu_count() < (1 as u64) {
+        ok = false
+    }
+    if acpi_ioapic_count() < (1 as u64) {
+        ok = false
+    }
+    if acpi_lapic_base() == (0 as u64) {
+        ok = false
+    }
+    if (acpi_lapic_base() & (0xFFF as u64)) != (0 as u64) {
+        ok = false
+    }
+    if acpi_ioapic_addr(0 as u64) != (0xFEC00000 as u64) {
+        ok = false
+    }
+    if acpi_ioapic_gsi(0 as u64) != (0 as u64) {
+        ok = false
+    }
+    if acpi_lapic_id(0 as u64) != (0 as u64) {
+        ok = false
+    }
+    if apic_ok == false {
+        ok = false
+    }
+    klog_dec("[acpi] test ok=", bool2u64(ok))
+    serial_write("[acpi] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

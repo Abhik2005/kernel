@@ -1,0 +1,29 @@
+// user_c.vl — third userland program (ROADMAP M19, multi-prog test).
+// Writes "C!" 20 times with a volatile burn loop between writes,
+// then exits 22 (98 on sink mismatch).
+
+
+use "userlib.vl"
+mut g_sink: u64 = 0 as u64
+
+act burn(n: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write(@g_sink, volatile_read(@g_sink) + (1 as u64))
+        i += 1
+    }
+}
+
+
+act _start() -> void {
+    mut rep: u64 = 0 as u64
+    loop rep < (20 as u64) {
+        user_puts("C!\n")
+        burn(400000 as u64)
+        rep += 1
+    }
+    if volatile_read(@g_sink) == (8000000 as u64) {
+        sys_exit(22 as u64)
+    }
+    sys_exit(98 as u64)
+}

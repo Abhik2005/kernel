@@ -1,0 +1,33 @@
+// pf_test.vl — injected page-fault test (ROADMAP M3).
+//
+// Separate ELF from kmain.vl (same boot.o/isr.o/cpu_data.o/panic.o, own
+// `kmain`): installs GDT/IDT via cpu_install(), sti, then reads the
+// unmapped physical/virtual address 0x10000000000 (256 GiB — beyond
+// the 4 GiB identity map built by boot.S, T30). Expected: #PF taken on
+// IST2 stack, isr_dispatch dumps vec/err/rip/cr2/rax/rsp to serial and
+// halts ("[halted: exception]"); the UNREACHABLE line never prints.
+// Build:
+//
+//   velo build tests/pf_test.vl build/boot.o build/isr.o \
+//       build/cpu_data.o build/panic.o --freestanding \
+//       --target x86_64-elf -T linker.ld -o build/pf_test.elf
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo PF test (M3) ===\r\n")
+    cpu_install()
+    asm("sti")
+    serial_write("[pf test] reading unmapped 0x10000000000...\r\n")
+
+    let bad: @u32 = 0x10000000000 as @u32
+    let v: u32 = volatile_read(bad)
+    serial_write("[pf test] UNREACHABLE: read returned ")
+    klog_hex64("", v as u64)
+
+    loop {
+        asm("hlt")
+    }
+}

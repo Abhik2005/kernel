@@ -1,0 +1,198 @@
+// demand_test.vl — demand paging + reclaim test (ROADMAP T26, gap 5.3).
+//
+// Phase A (kernel demand-zero): lazy pages allocate nothing until
+//   touched; reads see zeros, writes stick (dirty pages).
+// Phase B (file demand): lazy file pages fault in from boot module
+//   0 (initrd) with exact pattern bytes, zero-filled past EOF.
+// Phase C (reclaim): clean demand-zero pages are evicted by
+//   vmm_reclaim_as second-chance sweep (dirty + file pages kept);
+//   re-touch refaults a fresh zero page.
+// Phase D (ring3): user code writes a lazy USER zero page (faults
+//   in at CPL3), reads it back, exits 33.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+extern act sched_stack1() -> u64
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act enter_user_mode(rip: u64, rsp: u64) -> void
+extern act user_demand_entry() -> void
+extern act user_demand_end() -> void
+
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo demand paging test (T26) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    asm("sti")
+    let baseline: u64 = pmm_free_count()
+    // Phase A: kernel demand-zero pages (dirty after writes).
+    let va1: u64 = 0x80000000000 as u64
+    mut ai: u64 = 0 as u64
+    loop ai < (4 as u64) {
+        if vmm_map_lazy_zero(va1 + ai * (4096 as u64), 3 as u64) == false {
+            ok = false
+        }
+        ai += 1
+    }
+    let after_maps_a: u64 = pmm_free_count()
+    mut bi: u64 = 0 as u64
+    loop bi < (4 as u64) {
+        let va: u64 = va1 + bi * (4096 as u64)
+        if volatile_read(va as @u64) != (0 as u64) {
+            ok = false
+        }
+        volatile_write(va as @u64, (160 as u64) + bi)
+        if volatile_read(va as @u64) != (160 as u64) + bi {
+            ok = false
+        }
+        bi += 1
+    }
+    if pmm_free_count() != after_maps_a - (4 as u64) {
+        ok = false
+    }
+    klog_dec("[demand] zero ok=", bool2u64(ok))
+    // Phase B: file demand pages from boot module 0 (initrd).
+    if boot_module_count() < (1 as u64) {
+        ok = false
+    }
+    let vaf: u64 = 0x100000000000 as u64
+    mut fi: u64 = 0 as u64
+    loop fi < (3 as u64) {
+        if vmm_map_lazy_file(vaf + fi * (4096 as u64), 0 as u64, fi * (4096 as u64), 0 as u64) == false {
+            ok = false
+        }
+        fi += 1
+    }
+    let after_maps_f: u64 = pmm_free_count()
+    mut hi: i32 = 0
+    loop hi < 10 {
+        if volatile_read((vaf + (hi as u64)) as @u8) != "VELINITRD1"[hi] {
+            ok = false
+        }
+        hi += 1
+    }
+    if volatile_read((vaf + (10 as u64)) as @u8) != (0 as u8) {
+        ok = false
+    }
+    if volatile_read((vaf + (4096 as u64) + (20 as u64)) as @u8) != (90 as u8) {
+        ok = false
+    }
+    if volatile_read((vaf + (8192 as u64) + (89 as u64)) as @u8) != (239 as u8) {
+        ok = false
+    }
+    if volatile_read((vaf + (8192 as u64) + (100 as u64)) as @u8) != (0 as u8) {
+        ok = false
+    }
+    if pmm_free_count() != after_maps_f - (3 as u64) {
+        ok = false
+    }
+    klog_dec("[demand] file ok=", bool2u64(ok))
+    // Phase C: reclaim clean demand-zero pages (read-touched only).
+    let vab: u64 = 0x180000000000 as u64
+    mut ci: u64 = 0 as u64
+    loop ci < (3 as u64) {
+        if vmm_map_lazy_zero(vab + ci * (4096 as u64), 3 as u64) == false {
+            ok = false
+        }
+        if volatile_read((vab + ci * (4096 as u64)) as @u64) != (0 as u64) {
+            ok = false
+        }
+        ci += 1
+    }
+    let free_before_reclaim: u64 = pmm_free_count()
+    let evicted: u64 = vmm_reclaim_as(vmm_current_cr3(), 10 as u64)
+    if evicted != (3 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != free_before_reclaim + (3 as u64) {
+        ok = false
+    }
+    // Dirty phase-A pages must have survived reclaim intact.
+    if volatile_read(va1 as @u64) != (160 as u64) {
+        ok = false
+    }
+    // Refault an evicted page: fresh zero, one page reallocated.
+    if volatile_read(vab as @u64) != (0 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != free_before_reclaim + (2 as u64) {
+        ok = false
+    }
+    klog_dec("[demand] reclaim ok=", bool2u64(ok))
+    // Phase D: ring3 touch of a lazy USER zero page.
+    let code_pa: u64 = pmm_alloc_page()
+    let stack_pa: u64 = pmm_alloc_page()
+    if code_pa == (0 as u64) or stack_pa == (0 as u64) {
+        ok = false
+    }
+    if vmm_map(0x20000000 as u64, code_pa, 7 as u64) == false {
+        ok = false
+    }
+    if vmm_map(0x20001000 as u64, stack_pa, 7 as u64) == false {
+        ok = false
+    }
+    if vmm_map_lazy_zero(0x20003000 as u64, 7 as u64) == false {
+        ok = false
+    }
+    let ue: act() -> void = user_demand_entry
+    let src: u64 = ue as u64
+    let ue2: act() -> void = user_demand_end
+    let nbytes: u64 = (ue2 as u64) - src
+    mut wi: u64 = 0 as u64
+    asm("stac" ::: "memory")
+    loop wi < nbytes {
+        let byte: u8 = volatile_read((src + wi) as @u8)
+        volatile_write((0x20000000 as u64 + wi) as @u8, byte)
+        wi += 1
+    }
+    asm("clac" ::: "memory")
+    if ok == false {
+        serial_write("[demand] FAIL before ring3 entry\r\n")
+        asm("cli")
+        loop {
+            asm("hlt")
+        }
+    }
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    sched_setup_thread_ex(1 as u64, 0x20000000 as u64, sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, 0x20002000 as u64)
+    serial_write("[demand] entering user mode\r\n")
+    mut polls_d: u64 = 0 as u64
+    loop polls_d < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls_d += 1
+    }
+    let code_d: u64 = sched_exit_code(1 as u64)
+    klog_dec("[demand] user exited code=", code_d)
+    mut okd: bool = code_d == (33 as u64) and ok
+    asm("stac" ::: "memory")
+    let v_d: u64 = volatile_read(0x20003000 as @u64)
+    asm("clac" ::: "memory")
+    if v_d != (0x11223344 as u64) {
+        okd = false
+    }
+    klog_dec("[demand] ring3 ok=", bool2u64(okd))
+    serial_write("[demand] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,33 @@
+// panic2_test.vl — panic hardening test (ROADMAP T50, gap 11.1).
+//
+// Builds a 699-byte 'A' message and calls velo_kernel_panic
+// directly. The panic path must cap the serial output at 512
+// bytes, mirror the message to the VGA text buffer (checked by
+// the harness screendump), and halt (never return).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo panic hardening test (T50) ===\r\n")
+    cpu_install()
+    serial_write("[panic2] triggering bounded panic\r\n")
+    mut buf: [700]u8
+    mut i: u64 = 0 as u64
+    loop i < (699 as u64) {
+        buf[i as i32] = 65 as u8
+        i += 1
+    }
+    buf[699 as i32] = 0 as u8
+    let bp: @u8 = @buf[0]
+    let bpi: u64 = bp as u64
+    // Direct call to the C panic entry (an extern decl would
+    // collide with the freestanding header's weak definition).
+    asm("mov %0, %%rdi; call velo_kernel_panic" : : "r"(bpi) : "rdi", "memory")
+    serial_write("[panic2] UNREACHABLE: panic returned\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

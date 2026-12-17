@@ -1,0 +1,4 @@
+build/
+.velo_cache/
+*.elf
+*.o

@@ -1,0 +1,48 @@
+// fork_test.vl — COW fork test (ROADMAP T54).
+//
+// Launches USER_R.ELF (tests/user_fork.vl, LBA1152) via the
+// launcher; the user program forks, the child COW-writes its
+// globals + heap page and exits 7, the parent verifies its
+// copies are untouched and exits 150.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo fork test (T54) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    sched_init(3 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let st: i64 = launcher_exec_wait("USER_R.ELF", "USER_R.ELF", "", 0 as u64)
+    let okst: bool = st >= (0 as i64) and ((st as u64) >> (8 as u64)) == (150 as u64)
+    klog_dec("[fork] USER_R status=", st as u64)
+    klog_dec("[fork] test ok=", bool2u64(ok and okst))
+    serial_write("[fork] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

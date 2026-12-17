@@ -1,0 +1,444 @@
+// pci.vl — PCI enumeration via config mechanism #1 (ROADMAP M5).
+//
+// outl(0xCF8, addr) / inl(0xCFC): addr = 0x80000000 | bus<<16 |
+// slot<<11 | fn<<8 | (offset & 0xFC). Walks buses/slots/functions,
+// logs vendor/device/class per present device, and captures the
+// first VGA-class device's BAR0 (linear framebuffer on QEMU std VGA)
+// for fb.vl. Also hosts the shared inw/outw/outl/inl port helpers.
+use "serial.vl"
+use "../mm/vmm.vl"
+use "acpi.vl"
+
+extern act pci_intx_base() -> u64
+extern act pci_cap_base() -> u64
+
+view act outl(port: u16, val: u32) -> void {
+    asm("outl %0, %1" : : "a"(val), "Nd"(port))
+}
+
+view act inl(port: u16) -> u32 {
+    mut val: u32 = 0 as u32
+    asm("inl %1, %0" : "=a"(val) : "Nd"(port))
+    return val
+}
+
+view act outw(port: u16, val: u16) -> void {
+    asm("outw %0, %1" : : "a"(val), "Nd"(port))
+}
+
+view act inw(port: u16) -> u16 {
+    mut val: u16 = 0 as u16
+    asm("inw %1, %0" : "=a"(val) : "Nd"(port))
+    return val
+}
+
+// --- ECAM (T19): MCFG-discovered MMCONFIG window, CF8 fallback --------------
+// Address of (bus,slot,fn,off) in the ECAM window, or 0 when ECAM is
+// absent/out of range (caller falls back to CF8/CFC). Window pages
+// are mapped VA==phys on first touch per bus (256 pages per bus);
+// the latch re-checks acpi views so late acpi_init still enables it.
+
+mut g_ecam_base: u64 = 0 as u64
+mut g_ecam_end: u64 = 0 as u64
+mut g_ecam_bus: u64 = 9999 as u64
+
+act pci_ecam_addr(bus: u32, slot: u32, fn: u32, off: u32) -> u64 {
+    if g_ecam_base == (0 as u64) {
+        let b2: u64 = acpi_mcfg_base()
+        if b2 != (0 as u64) {
+            g_ecam_base = b2
+            g_ecam_end = acpi_mcfg_end_bus()
+            klog_hex64("[pci] ECAM base=", g_ecam_base)
+            klog_dec("[pci] ECAM end bus=", g_ecam_end)
+        }
+    }
+    if g_ecam_base == (0 as u64) {
+        return 0 as u64
+    }
+    if (bus as u64) > g_ecam_end {
+        return 0 as u64
+    }
+    if (bus as u64) != g_ecam_bus {
+        g_ecam_bus = bus as u64
+        let base: u64 = g_ecam_base + (bus as u64) * (1048576 as u64)
+        mut pg: u64 = 0 as u64
+        loop pg < (256 as u64) {
+            let ok_pg: bool = vmm_map(base + pg * (4096 as u64), base + pg * (4096 as u64), 0x13 as u64)
+            if ok_pg == false {
+                serial_write("[pci] ECAM page map failed\r\n")
+            }
+            pg += 1
+        }
+    }
+    return g_ecam_base + ((bus as u64) << (20 as u64)) + ((slot as u64) << (15 as u64)) + ((fn as u64) << (12 as u64)) + ((off & (0xFFF as u32)) as u64)
+}
+
+view act pci_cfg_read32(bus: u32, slot: u32, fn: u32, off: u32) -> u32 {
+    let eva: u64 = pci_ecam_addr(bus, slot, fn, off)
+    if eva != (0 as u64) {
+        return volatile_read(eva as @u32)
+    }
+    let addr: u32 = (0x80000000 as u32) | (bus << (16 as u32)) | (slot << (11 as u32)) | (fn << (8 as u32)) | (off & (0xFC as u32))
+    outl(0xCF8 as u16, addr)
+    return inl(0xCFC as u16)
+}
+
+view act pci_cfg_write32(bus: u32, slot: u32, fn: u32, off: u32, val: u32) -> void {
+    let eva: u64 = pci_ecam_addr(bus, slot, fn, off)
+    if eva != (0 as u64) {
+        volatile_write(eva as @u32, val)
+        return
+    }
+    let addr: u32 = (0x80000000 as u32) | (bus << (16 as u32)) | (slot << (11 as u32)) | (fn << (8 as u32)) | (off & (0xFC as u32))
+    outl(0xCF8 as u16, addr)
+    outl(0xCFC as u16, val)
+}
+
+view act pci_cfg_read16(bus: u32, slot: u32, fn: u32, off: u32) -> u32 {
+    // True word-sized config transaction (inw to 0xCFC+off&3): some
+    // QEMU config-write handlers (msix_write_config) gate on the
+    // exact access offset/length, so dword RMW writes to the
+    // aligned dword covering a control register never reach them.
+    let eva: u64 = pci_ecam_addr(bus, slot, fn, off)
+    if eva != (0 as u64) {
+        return volatile_read(eva as @u16) as u32
+    }
+    let addr: u32 = (0x80000000 as u32) | (bus << (16 as u32)) | (slot << (11 as u32)) | (fn << (8 as u32)) | (off & (0xFC as u32))
+    outl(0xCF8 as u16, addr)
+    return inw(((0xCFC as u32) + (off & (3 as u32))) as u16) as u32
+}
+
+view act pci_cfg_write16(bus: u32, slot: u32, fn: u32, off: u32, val: u32) -> void {
+    let eva: u64 = pci_ecam_addr(bus, slot, fn, off)
+    if eva != (0 as u64) {
+        volatile_write(eva as @u16, val as u16)
+        return
+    }
+    let addr: u32 = (0x80000000 as u32) | (bus << (16 as u32)) | (slot << (11 as u32)) | (fn << (8 as u32)) | (off & (0xFC as u32))
+    outl(0xCF8 as u16, addr)
+    outw(((0xCFC as u32) + (off & (3 as u32))) as u16, val as u16)
+}
+
+view act pci_cfg_read8(bus: u32, slot: u32, fn: u32, off: u32) -> u32 {
+    let dw: u32 = pci_cfg_read32(bus, slot, fn, off)
+    return (dw >> ((off & (3 as u32)) * (8 as u32))) & (0xFF as u32)
+}
+
+// Walk the capability list (status bit4 + pointer at 0x34); returns
+// the offset of capability `want`, or 0 when absent.
+act pci_cap_find(bus: u32, slot: u32, fn: u32, want: u32) -> u64 {
+    let status: u32 = pci_cfg_read16(bus, slot, fn, 0x06 as u32)
+    if (status & (16 as u32)) == (0 as u32) {
+        return 0 as u64
+    }
+    mut ptr: u32 = pci_cfg_read8(bus, slot, fn, 0x34 as u32)
+    mut guard: u64 = 0 as u64
+    loop ptr != (0 as u32) and guard < (64 as u64) {
+        let id: u32 = pci_cfg_read8(bus, slot, fn, ptr)
+        if id == want {
+            return ptr as u64
+        }
+        ptr = pci_cfg_read8(bus, slot, fn, ptr + (1 as u32))
+        guard += 1
+    }
+    return 0 as u64
+}
+
+act pci_bar_phys(bus: u32, slot: u32, fn: u32, bar: u64) -> u64 {
+    let lo: u32 = pci_cfg_read32(bus, slot, fn, (16 as u32) + (bar as u32) * (4 as u32))
+    if (lo & (1 as u32)) != (0 as u32) {
+        return 0 as u64
+    }
+    if (lo & (6 as u32)) == (4 as u32) {
+        let hi: u32 = pci_cfg_read32(bus, slot, fn, (20 as u32) + (bar as u32) * (4 as u32))
+        return ((hi as u64) << (32 as u64)) | ((lo & (0xFFFFFFF0 as u32)) as u64)
+    }
+    return (lo & (0xFFFFFFF0 as u32)) as u64
+}
+
+act pci_decode(idx: u64) -> u64 {
+    // Returns the stashed devkey (bus<<16 | slot<<11 | fn<<8).
+    return volatile_read((pci_intx_base() + idx * (16 as u64)) as @u64)
+}
+
+// --- MSI (T18): single-message, physical dest, edge, fixed delivery ---------
+// Message address 0xFEE00000 | dest<<12 targets the LAPIC directly;
+// data = vector. INTx is disabled in the command register so the
+// device cannot storm via the legacy pin once claimed.
+
+view act pci_msi_enable(idx: u64, vector: u32, dest: u64) -> bool {
+    let off: u64 = pci_device_msi_cap(idx)
+    if off == (0 as u64) {
+        return false
+    }
+    let key: u64 = pci_decode(idx)
+    let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+    let off32: u32 = off as u32
+    let ctrl: u32 = pci_cfg_read16(bus, slot, fn, off32 + (2 as u32))
+    let addr: u32 = (0xFEE00000 as u32) | (((dest & (0xFF as u64)) as u32) << (12 as u32))
+    let data: u32 = vector & (0xFF as u32)
+    pci_cfg_write32(bus, slot, fn, off32 + (4 as u32), addr)
+    if (ctrl & (128 as u32)) != (0 as u32) {
+        pci_cfg_write32(bus, slot, fn, off32 + (8 as u32), 0 as u32)
+        pci_cfg_write16(bus, slot, fn, off32 + (10 as u32), data)
+    } else {
+        pci_cfg_write16(bus, slot, fn, off32 + (8 as u32), data)
+    }
+    let cmd: u32 = pci_cfg_read16(bus, slot, fn, 0x04 as u32)
+    pci_cfg_write16(bus, slot, fn, 0x04 as u32, cmd | (1024 as u32) | (6 as u32))
+    pci_cfg_write16(bus, slot, fn, off32 + (2 as u32), ctrl | (1 as u32))
+    klog_hex64("[pci] MSI vector=", vector as u64)
+    serial_write("[pci] MSI enabled\r\n")
+    let back: u32 = pci_cfg_read16(bus, slot, fn, off32 + (2 as u32))
+    return (back & (1 as u32)) == (1 as u32)
+}
+
+// --- MSI-X (T18): program table entry, then function-enable ------------------
+
+view act pci_msix_map(idx: u64, entry: u64, vector: u32, dest: u64) -> bool {
+    let off: u64 = pci_device_msix_cap(idx)
+    if off == (0 as u64) {
+        return false
+    }
+    let key: u64 = pci_decode(idx)
+    let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+    let off32: u32 = off as u32
+    let ctrl: u32 = pci_cfg_read16(bus, slot, fn, off32 + (2 as u32))
+    let nent: u64 = ((ctrl & (0x3FF as u32)) + (1 as u32)) as u64
+    if entry >= nent {
+        return false
+    }
+    let tinfo: u32 = pci_cfg_read32(bus, slot, fn, off32 + (4 as u32))
+    let bir: u64 = (tinfo & (7 as u32)) as u64
+    let toff: u64 = (tinfo & (0xFFFFFFF8 as u32)) as u64
+    let bar: u64 = pci_bar_phys(bus, slot, fn, bir)
+    if bar == (0 as u64) {
+        return false
+    }
+    let ephys: u64 = bar + toff + entry * (16 as u64)
+    let page: u64 = ephys & ~(0xFFF as u64)
+    if vmm_map(page, page, 0x13 as u64) == false {
+        return false
+    }
+    let addr: u32 = (0xFEE00000 as u32) | (((dest & (0xFF as u64)) as u32) << (12 as u32))
+    volatile_write(ephys as @u32, addr)
+    volatile_write((ephys + (4 as u64)) as @u32, 0 as u32)
+    volatile_write((ephys + (8 as u64)) as @u32, vector & (0xFF as u32))
+    volatile_write((ephys + (12 as u64)) as @u32, 0 as u32)
+    klog_hex64("[pci] msix entry addr=", volatile_read(ephys as @u32) as u64)
+    klog_hex64("[pci] msix entry data=", volatile_read((ephys + (8 as u64)) as @u32) as u64)
+    klog_hex64("[pci] MSI-X vector=", vector as u64)
+    return true
+}
+
+view act pci_msix_enable(idx: u64) -> bool {
+    let off: u64 = pci_device_msix_cap(idx)
+    if off == (0 as u64) {
+        return false
+    }
+    let key: u64 = pci_decode(idx)
+    let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+    let off32: u32 = off as u32
+    let cmd: u32 = pci_cfg_read16(bus, slot, fn, 0x04 as u32)
+    pci_cfg_write16(bus, slot, fn, 0x04 as u32, cmd | (1024 as u32) | (6 as u32))
+    let ctrl: u32 = pci_cfg_read16(bus, slot, fn, off32 + (2 as u32))
+    pci_cfg_write16(bus, slot, fn, off32 + (2 as u32), (ctrl | (16384 as u32)) & ~(32768 as u32))
+    serial_write("[pci] MSI-X enabled\r\n")
+    let back: u32 = pci_cfg_read16(bus, slot, fn, off32 + (2 as u32))
+    return (back & (16384 as u32)) == (16384 as u32)
+}
+
+view act pci_device_key(idx: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    return pci_decode(idx)
+}
+
+view act pci_device_bar(idx: u64, bar: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    let key: u64 = pci_decode(idx)
+    let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+    return pci_bar_phys(bus, slot, fn, bar)
+}
+
+// BAR sizing (T72): write all-ones, read the mask, restore.
+// Returns the decoded size in bytes (0 for absent/invalid BARs).
+view act pci_bar_size(idx: u64, bar: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) or bar >= (6 as u64) {
+        return 0 as u64
+    }
+    let key: u64 = pci_decode(idx)
+    let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+    let off: u32 = (16 as u32) + (bar as u32) * (4 as u32)
+    let orig_lo: u32 = pci_cfg_read32(bus, slot, fn, off)
+    if orig_lo == (0 as u32) {
+        return 0 as u64
+    }
+    let is64: bool = ((orig_lo >> (1 as u32)) & (3 as u32)) == (2 as u32)
+    mut orig_hi: u32 = 0 as u32
+    if is64 and bar < (5 as u64) {
+        orig_hi = pci_cfg_read32(bus, slot, fn, off + (4 as u32))
+    }
+    pci_cfg_write32(bus, slot, fn, off, 4294967295 as u32)
+    if is64 and bar < (5 as u64) {
+        pci_cfg_write32(bus, slot, fn, off + (4 as u32), 4294967295 as u32)
+    }
+    let mask_lo: u32 = pci_cfg_read32(bus, slot, fn, off)
+    mut mask_hi: u32 = 0 as u32
+    if is64 and bar < (5 as u64) {
+        mask_hi = pci_cfg_read32(bus, slot, fn, off + (4 as u32))
+    }
+    pci_cfg_write32(bus, slot, fn, off, orig_lo)
+    if is64 and bar < (5 as u64) {
+        pci_cfg_write32(bus, slot, fn, off + (4 as u32), orig_hi)
+    }
+    if is64 and bar < (5 as u64) {
+        let mask64: u64 = (mask_lo as u64) | ((mask_hi as u64) << (32 as u64))
+        let base_mask64: u64 = mask64 & ~(15 as u64)
+        if base_mask64 == (0 as u64) {
+            return 0 as u64
+        }
+        return (~base_mask64) + (1 as u64)
+    }
+    let base_mask32: u32 = mask_lo & ~(15 as u32)
+    if base_mask32 == (0 as u32) {
+        return 0 as u64
+    }
+    return ((~base_mask32) + (1 as u32)) as u64
+}
+
+mut g_vga_bar: u64 = 0 as u64
+mut g_vga_found: bool = false
+mut g_pci_count: u64 = 0 as u64
+
+view act pci_vga_bar() -> u64 {
+    return g_vga_bar
+}
+
+view act pci_vga_found() -> bool {
+    return g_vga_found
+}
+
+view act pci_device_count() -> u64 {
+    return g_pci_count
+}
+
+// INTx stash (T17): per-device interrupt line/pin from config space
+// offset 0x3C, stored during enumeration (cpu_data.S pci_intx_data,
+// 16 entries x {devkey, pin | line<<8}).
+view act pci_device_int_pin(idx: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    let v: u64 = volatile_read((pci_intx_base() + idx * (16 as u64) + (8 as u64)) as @u64)
+    return (v >> (8 as u64)) & (0xFF as u64)
+}
+
+view act pci_device_int_line(idx: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    let v: u64 = volatile_read((pci_intx_base() + idx * (16 as u64) + (8 as u64)) as @u64)
+    return v & (0xFF as u64)
+}
+
+view act pci_device_msi_cap(idx: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((pci_cap_base() + idx * (16 as u64)) as @u64)
+}
+
+view act pci_device_msix_cap(idx: u64) -> u64 {
+    if idx >= g_pci_count or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((pci_cap_base() + idx * (16 as u64) + (8 as u64)) as @u64)
+}
+
+act pci_log_device(bus: u64, slot: u64, fn: u64, id_dword: u32, class_dword: u32) -> void {
+    klog_dec("[pci] bus=", bus)
+    klog_dec("  slot=", slot)
+    klog_dec("  fn=", fn)
+    klog_hex64("  vendor=", (id_dword & (0xFFFF as u32)) as u64)
+    klog_hex64("  device=", (id_dword >> (16 as u32)) as u64)
+    klog_hex64("  class=", (class_dword >> (24 as u32)) as u64)
+    klog_hex64("  subclass=", ((class_dword >> (16 as u32)) & (0xFF as u32)) as u64)
+}
+
+act pci_scan_fn(bus: u64, slot: u64, fn: u64) -> void {
+    let id_dword: u32 = pci_cfg_read32(bus as u32, slot as u32, fn as u32, 0 as u32)
+    let vendor: u32 = id_dword & (0xFFFF as u32)
+    if vendor == (0xFFFF as u32) {
+        return
+    }
+    let class_dword: u32 = pci_cfg_read32(bus as u32, slot as u32, fn as u32, 8 as u32)
+    pci_log_device(bus, slot, fn, id_dword, class_dword)
+    let intx: u32 = pci_cfg_read32(bus as u32, slot as u32, fn as u32, 0x3C as u32)
+    klog_dec("  intpin=", ((intx >> (8 as u32)) & (0xFF as u32)) as u64)
+    if g_pci_count < (16 as u64) {
+        let slot_base: u64 = pci_intx_base() + g_pci_count * (16 as u64)
+        volatile_write(slot_base as @u64, (bus << (16 as u64)) | (slot << (11 as u64)) | (fn << (8 as u64)))
+        volatile_write((slot_base + (8 as u64)) as @u64, (intx & (0xFFFF as u32)) as u64)
+    }
+    let msi_off: u64 = pci_cap_find(bus as u32, slot as u32, fn as u32, 0x05 as u32)
+    let msix_off: u64 = pci_cap_find(bus as u32, slot as u32, fn as u32, 0x11 as u32)
+    klog_hex64("  msi cap=", msi_off)
+    klog_hex64("  msix cap=", msix_off)
+    if g_pci_count < (16 as u64) {
+        let cap_slot: u64 = pci_cap_base() + g_pci_count * (16 as u64)
+        volatile_write(cap_slot as @u64, msi_off)
+        volatile_write((cap_slot + (8 as u64)) as @u64, msix_off)
+    }
+    g_pci_count += 1
+    let cls: u32 = class_dword >> (24 as u32)
+    let sub: u32 = (class_dword >> (16 as u32)) & (0xFF as u32)
+    if cls == (3 as u32) and sub == (0 as u32) and g_vga_found == false {
+        let bar0: u32 = pci_cfg_read32(bus as u32, slot as u32, fn as u32, 16 as u32)
+        if (bar0 & (1 as u32)) == (0 as u32) {
+            g_vga_bar = (bar0 & (0xFFFFFFF0 as u32)) as u64
+            g_vga_found = true
+            klog_hex64("[pci] VGA BAR0=", g_vga_bar)
+        }
+    }
+}
+
+view act pci_enum() -> u64 {
+    g_pci_count = 0 as u64
+    mut bus: u64 = 0 as u64
+    loop bus < (256 as u64) {
+        mut slot: u64 = 0 as u64
+        loop slot < (32 as u64) {
+            let id0: u32 = pci_cfg_read32(bus as u32, slot as u32, 0 as u32, 0 as u32)
+            if (id0 & (0xFFFF as u32)) != (0xFFFF as u32) {
+                pci_scan_fn(bus, slot, 0 as u64)
+                let hdr: u32 = pci_cfg_read32(bus as u32, slot as u32, 0 as u32, 12 as u32)
+                let hdr_type: u32 = (hdr >> (16 as u32)) & (0xFF as u32)
+                if (hdr_type & (128 as u32)) != (0 as u32) {
+                    mut fn: u64 = 1 as u64
+                    loop fn < (8 as u64) {
+                        pci_scan_fn(bus, slot, fn)
+                        fn += 1
+                    }
+                }
+            }
+            slot += 1
+        }
+        bus += 1
+    }
+    klog_dec("[pci] devices found=", g_pci_count)
+    return g_pci_count
+}

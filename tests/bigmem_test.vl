@@ -1,0 +1,126 @@
+// bigmem_test.vl — >256 MiB PMM test (ROADMAP T30, gap 5.2).
+//
+// Booted with -m 1024 (1 GiB RAM; the legacy cap was 256 MiB).
+// Verifies: the PMM manages RAM above the old 256 MiB ceiling
+// (a 70000-page contiguous allocation — impossible under the old
+// 65536-page cap — lands with its tail above 0x10000000 and is
+// writable there through the extended 4 GiB boot identity map),
+// segregated-run alloc_page sanity, and exact free-count restore.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/acpi.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo bigmem test (T30) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    acpi_init(mb_info)
+    mut ok: bool = true
+    let baseline: u64 = pmm_free_count()
+    klog_dec("[bigmem] baseline free=", baseline)
+    if baseline < (70000 as u64) {
+        ok = false
+    }
+    // 70000-page contig: crosses the old 256 MiB ceiling by construction.
+    let c: u64 = pmm_alloc_contig(70000 as u64)
+    if c == (0 as u64) {
+        ok = false
+    }
+    let end: u64 = c + (70000 as u64) * (4096 as u64)
+    if c != (0 as u64) and end <= (0x10000000 as u64) {
+        ok = false
+    }
+    if c != (0 as u64) {
+        volatile_write(c as @u64, 0xAAAA0001 as u64)
+        volatile_write((c + (69999 as u64) * (4096 as u64)) as @u64, 0xBBBB0002 as u64)
+        if volatile_read(c as @u64) != (0xAAAA0001 as u64) {
+            ok = false
+        }
+        if volatile_read((c + (69999 as u64) * (4096 as u64)) as @u64) != (0xBBBB0002 as u64) {
+            ok = false
+        }
+        klog_hex64("[bigmem] contig base=", c)
+        klog_hex64("[bigmem] contig end=", end)
+        mut fi: u64 = 0 as u64
+        loop fi < (70000 as u64) {
+            pmm_free_page(c + fi * (4096 as u64))
+            fi += 1
+        }
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    // alloc_page churn sanity (segregated runs path).
+    mut ai: u64 = 0 as u64
+    loop ai < (1000 as u64) {
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) or (pg & (4095 as u64)) != (0 as u64) {
+            ok = false
+        }
+        if pg != (0 as u64) {
+            volatile_write(pg as @u64, 0xC0FFEE as u64)
+            if volatile_read(pg as @u64) != (0xC0FFEE as u64) {
+                ok = false
+            }
+            pmm_free_page(pg)
+        }
+        ai += 1
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    // NUMA node allocation (T30): SRAT parsed on q35 (2 nodes);
+    // node1 pages must land in node1's range, unknown nodes fall
+    // back to any page.
+    let ncount: u64 = acpi_node_count()
+    klog_dec("[bigmem] numa nodes=", ncount)
+    let np0: u64 = pmm_alloc_page_node(0 as u64)
+    if np0 == (0 as u64) {
+        ok = false
+    }
+    if ncount >= (1 as u64) {
+        if np0 < acpi_node_base(0 as u64) or np0 >= acpi_node_end(0 as u64) {
+            ok = false
+        }
+        klog_hex64("[bigmem] node0 base=", acpi_node_base(0 as u64))
+        klog_hex64("[bigmem] node0 end=", acpi_node_end(0 as u64))
+    }
+    if np0 != (0 as u64) {
+        pmm_free_page(np0)
+    }
+    if ncount >= (2 as u64) {
+        let np1: u64 = pmm_alloc_page_node(1 as u64)
+        if np1 == (0 as u64) or np1 < acpi_node_base(1 as u64) or np1 >= acpi_node_end(1 as u64) {
+            ok = false
+        }
+        if np1 != (0 as u64) {
+            pmm_free_page(np1)
+        }
+    }
+    let npf: u64 = pmm_alloc_page_node(99 as u64)
+    if npf == (0 as u64) {
+        ok = false
+    }
+    if npf != (0 as u64) {
+        pmm_free_page(npf)
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[bigmem] test ok=", bool2u64(ok))
+    serial_write("[bigmem] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

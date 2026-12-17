@@ -1,0 +1,70 @@
+// vfs_syscall_test.vl — VFS syscalls from ring 3 (ROADMAP M21).
+//
+// Loads user_vfs.elf (LBA192) like elfload_test, with an extended
+// dispatch: syscall 3 = vfs open (rsi=name ptr, rdx=len -> rax=fd),
+// 4 = vfs read (rdi=fd, rsi=dst, rdx=len -> rax=n), 5 = vfs close.
+// The user program reads HELLO.TXT through the kernel VFS, checks
+// contents + EOF, and exits 41.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/mm/vfs.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+extern act sched_stack1() -> u64
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act enter_user_mode(rip: u64, rsp: u64) -> void
+
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS syscall test (M21) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    asm("sti")
+    if vfs_init() == false {
+        serial_write("[vfssys] FAIL: vfs mount failed\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let size: u64 = elf_size_at(6 as u32)
+    if elf_load_at(192 as u32, size) == false {
+        serial_write("[vfssys] FAIL: load failed\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+    sched_init(2 as u64)
+    klog_hex64("[vfssys] entering user entry=", elf_entry())
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    serial_write("[vfssys] user exited code=")
+    klog_dec("", sched_exit_code(1 as u64))
+    serial_write("[vfssys] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

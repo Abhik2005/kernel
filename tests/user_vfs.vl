@@ -1,0 +1,59 @@
+// user_vfs.vl — VFS syscall user program (ROADMAP M21).
+// Opens HELLO.TXT via syscall 3 (open), reads it via syscall 4
+// (read), checks contents + EOF, closes (syscall 5), exits 41.
+
+
+
+
+
+use "userlib.vl"
+act bad_ptr() -> @u8 {
+    let v: u64 = ((0xFFFFFFFF as u64) << (32 as u64)) | (0x80100000 as u64)
+    return v as @u8
+}
+
+
+
+act _start() -> void {
+    mut buf: [64]u8
+    let fd: i64 = sys_open("HELLO.TXT", 9 as u64)
+    if fd < (0 as i64) {
+        user_puts("user open FAILED\n")
+        sys_exit(31 as u64)
+    }
+    let n: u64 = sys_read(fd, @buf[0], 64 as u64)
+    mut ok: bool = false
+    if n == (15 as u64) {
+        mut i: i32 = 0
+        ok = true
+        loop i < 15 {
+            if buf[i] != "hello from vfs\n"[i] {
+                ok = false
+            }
+            i += 1
+        }
+    }
+    if ok {
+        user_puts("user read hello ok\n")
+    } else {
+        user_puts("user read BAD\n")
+        sys_exit(32 as u64)
+    }
+    let n2: u64 = sys_read(fd, @buf[0], 64 as u64)
+    if n2 == (0 as u64) {
+        user_puts("user eof ok\n")
+    } else {
+        user_puts("user eof BAD\n")
+        sys_exit(33 as u64)
+    }
+    let bad_r: u64 = sys_read(fd, bad_ptr(), 4 as u64)
+    let bad_w: u64 = sys_write_ptr(bad_ptr(), 4 as u64)
+    if bad_r == ((0 as u64) - (1 as u64)) and bad_w == ((0 as u64) - (1 as u64)) {
+        user_puts("badptr rejected\n")
+    } else {
+        user_puts("badptr ACCEPTED\n")
+        sys_exit(42 as u64)
+    }
+    sys_close(fd)
+    sys_exit(41 as u64)
+}

@@ -1,0 +1,27 @@
+// user_exc.vl — #DB/SIGTRAP delivery probe (ROADMAP T63).
+//
+// Installs a SIGTRAP (5) handler, executes `int1` (#DB): the
+// kernel must deliver SIGTRAP to the handler (not fault-kill).
+// The handler exits 141 directly (returning would re-execute
+// int1 forever). Without delivery the thread would be
+// fault-killed with status 133 (128+5).
+use "userlib.vl"
+
+extern act sig_restorer() -> void
+
+act on_trap(sig: u64) -> void {
+    sys_exit(141 as u64)
+}
+
+act _start() -> void {
+    mut sa: [4]u64
+    let h: act(u64) -> void = on_trap
+    let r: act() -> void = sig_restorer
+    sa[0] = h as u64
+    sa[1] = 0 as u64
+    sa[2] = r as u64
+    sa[3] = 0 as u64
+    check(sys_sigaction(5 as u64, @sa[0], @sa[0]) == (0 as u64), 142 as u64)
+    asm("int1" ::: "memory")
+    sys_exit(143 as u64)
+}

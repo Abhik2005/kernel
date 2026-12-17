@@ -1,0 +1,147 @@
+// heap_test.vl — PMM + slab heap stress test (ROADMAP M4).
+//
+// Separate ELF (own kmain): installs CPU tables + PMM + heap, then
+//   1. zone-over-slab demo: buffer zone on a heap_alloc(512) chunk,
+//   2. pattern alloc/free across size classes (+ LIFO reuse check),
+//   3. pmm_alloc_contig(16) write/read across pages, then free all,
+//   4. stores 200 class-512 chunks, then exhausts the heap with
+//      class-2048 allocations until alloc returns 0 (OOM), logs the
+//      count, frees every stored chunk, and proves recovery with a
+//      fresh alloc+readback,
+//   5. deliberate double-free of a stored chunk — its slab was
+//      fully freed in step 4 and returned to the PMM (T25), so the
+//      magic check fires: "[heap] bad free: bad slab magic" +
+//      "[heap] halted: bad free".
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/apic.vl"
+
+act test_fail(msg: string) -> void {
+    asm("cli")
+    serial_write(msg)
+    loop {
+        asm("hlt")
+    }
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo heap/PMM test (M4) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    heap_init()
+    asm("sti")
+
+    // 1. Zone over a heap chunk
+    let zb: u64 = heap_alloc(512 as u64)
+    if zb == (0 as u64) {
+        test_fail("[heap test] FAIL: zone buffer alloc returned 0\r\n")
+    }
+    mut zone_ok: bool = false
+    zone (zb as @u8, 512) {
+        let q: @u32 = zone_alloc(@u32, 4)
+        q[0] = 0x0BADF00D as u32
+        if q[0] == (0x0BADF00D as u32) {
+            zone_ok = true
+        }
+    }
+    klog_dec("[heap] zone-over-slab ok=", bool2u64(zone_ok))
+
+    // 2. Patterns across classes + LIFO reuse
+    let a: u64 = heap_alloc(32 as u64)
+    let b: u64 = heap_alloc(100 as u64)
+    let c: u64 = heap_alloc(2000 as u64)
+    if a == (0 as u64) or b == (0 as u64) or c == (0 as u64) {
+        test_fail("[heap test] FAIL: pattern alloc returned 0\r\n")
+    }
+    volatile_write(a as @u64, 0xAAAAAAAA as u64)
+    volatile_write(b as @u64, 0xBBBBBBBB as u64)
+    volatile_write(c as @u64, 0xCCCCCCCC as u64)
+    mut pat_ok: bool = false
+    if volatile_read(a as @u64) == (0xAAAAAAAA as u64) and volatile_read(b as @u64) == (0xBBBBBBBB as u64) and volatile_read(c as @u64) == (0xCCCCCCCC as u64) {
+        pat_ok = true
+    }
+    klog_dec("[heap] pattern alloc ok=", bool2u64(pat_ok))
+    heap_free(b)
+    let b2: u64 = heap_alloc(100 as u64)
+    klog_dec("[heap] LIFO reuse ok=", bool2u64(b2 == b))
+
+    // 3. Contiguous PMM allocation
+    let cg: u64 = pmm_alloc_contig(16 as u64)
+    if cg == (0 as u64) {
+        test_fail("[heap test] FAIL: pmm_alloc_contig returned 0\r\n")
+    }
+    volatile_write((cg + (4096 as u64)) as @u64, 0xC0FFEE as u64)
+    let cg_back: u64 = volatile_read((cg + (4096 as u64)) as @u64)
+    klog_dec("[pmm] contig16 page2 ok=", bool2u64(cg_back == (0xC0FFEE as u64)))
+    mut fi0: u64 = 0 as u64
+    loop fi0 < (16 as u64) {
+        pmm_free_page(cg + fi0 * (4096 as u64))
+        fi0 += 1
+    }
+    serial_write("[pmm] contig16 freed\r\n")
+
+    // 4. Store 200 class-512 chunks, exhaust heap, recover
+    mut stored: [256]u64
+    stored[0] = a
+    stored[1] = b2
+    stored[2] = c
+    mut si: i32 = 3
+    loop si < 203 {
+        let p: u64 = heap_alloc(512 as u64)
+        if p == (0 as u64) {
+            test_fail("[heap test] FAIL: stored alloc returned 0\r\n")
+        }
+        stored[si] = p
+        si += 1
+    }
+    serial_write("[heap] stored 203 chunks\r\n")
+    mut exhausted: u64 = 0 as u64
+    mut got: u64 = 1 as u64
+    loop got != (0 as u64) {
+        got = heap_alloc(2048 as u64)
+        if got != (0 as u64) {
+            exhausted += 1
+        }
+    }
+    klog_dec("[heap] exhausted after 2048-allocs=", exhausted)
+    serial_write("[heap] OOM returned 0 (no corrupt pointer)\r\n")
+    mut fi: i32 = 0
+    loop fi < si {
+        heap_free(stored[fi])
+        fi += 1
+    }
+    serial_write("[heap] freed all stored chunks\r\n")
+    let rec: u64 = heap_alloc(512 as u64)
+    mut rec_ok: bool = false
+    if rec != (0 as u64) {
+        volatile_write(rec as @u64, 0x1234 as u64)
+        if volatile_read(rec as @u64) == (0x1234 as u64) {
+            rec_ok = true
+        }
+    }
+    klog_dec("[heap] recovered alloc ok=", bool2u64(rec_ok))
+
+    // 5. Deliberate double free (stored[1] was freed in step 4 and not
+    //    reallocated — recovery popped a class-512 chunk)
+    serial_write("[heap test] deliberate double free of stored[1]...\r\n")
+    heap_free(stored[1])
+    serial_write("[heap test] UNREACHABLE: double free was not detected\r\n")
+
+    loop {
+        asm("hlt")
+    }
+}

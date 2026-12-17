@@ -1,0 +1,15 @@
+// user_fault.vl — deliberately faulting user program (ROADMAP T8).
+// Writes one line, then reads an unmapped address (0x40000000 is
+// beyond the 1 GiB identity range in its AS) to take a CPL3 #PF.
+// The kernel exception path must kill THIS thread only (T8) while
+// other threads keep running. Exit 61 is unreachable if T8 works.
+
+
+use "userlib.vl"
+act _start() -> void {
+    user_puts("F before fault\n")
+    let boom: u8 = volatile_read(0x40000000 as @u8)
+    user_puts("F UNREACHABLE\n")
+    loop boom == (0xFF as u8) {
+    }
+}

@@ -1,0 +1,137 @@
+// heap3_test.vl — user heap syscalls test (ROADMAP T39, gap 7.4).
+//
+// Loads USER_I.ELF (tests/user_heap.vl, LBA576) into its own AS
+// as thread 1 via the legacy LBA path (no VFS cache pages, so PMM
+// accounting stays exact). The user program exercises brk
+// (query/grow/shrink/regrow/below-base) and mmap-lite (arena bump,
+// explicit hint, bad len/flags, munmap) and exits 80. Main then
+// verifies page-table state in the exited thread's AS (brk pages
+// present, munmap-ed pages gone, hint page present), reaps, and
+// checks the PMM free count returns to the pre-load baseline.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+// Raw leaf PTE for va in root's tables (0 = not present at any level).
+act pte_of(root: u64, va: u64) -> u64 {
+    let e4: u64 = vmm_tab_read(root, (va >> (39 as u64)) & (511 as u64))
+    if (e4 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    let e2: u64 = vmm_tab_read(e4 & vmm_phys_mask(), (va >> (30 as u64)) & (511 as u64))
+    if (e2 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    if (e2 & (128 as u64)) != (0 as u64) {
+        return e2
+    }
+    let e3: u64 = vmm_tab_read(e2 & vmm_phys_mask(), (va >> (21 as u64)) & (511 as u64))
+    if (e3 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    if (e3 & (128 as u64)) != (0 as u64) {
+        return e3
+    }
+    return vmm_tab_read(e3 & vmm_phys_mask(), (va >> (12 as u64)) & (511 as u64))
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo user heap test (T39) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let baseline: u64 = pmm_free_count()
+    let cr3: u64 = sched_new_address_space(1 as u64)
+    if cr3 == (0 as u64) {
+        ok = false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_at(576 as u32, elf_size_at(14 as u32))
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    if loaded == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    klog_dec("[heap3] load ok=", bool2u64(loaded))
+    serial_write("[heap3] program launched\r\n")
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    let code: u64 = sched_exit_code(1 as u64)
+    serial_write("[heap3] user exited code=")
+    klog_dec("", code)
+    if code != (80 as u64) {
+        ok = false
+    }
+    // PTE state in the exited thread's AS (before reap).
+    let troot: u64 = volatile_read(sched_slot(1 as u64) + 5)
+    let brkva: u64 = 0x30800000 as u64
+    let arena: u64 = 0x38800000 as u64
+    mut pt_ok: bool = true
+    if (pte_of(troot, brkva) & (1 as u64)) == (0 as u64) {
+        pt_ok = false
+    }
+    if (pte_of(troot, brkva + (4096 as u64)) & (1 as u64)) == (0 as u64) {
+        pt_ok = false
+    }
+    if pte_of(troot, arena) != (0 as u64) {
+        pt_ok = false
+    }
+    if (pte_of(troot, arena + (65536 as u64)) & (1 as u64)) == (0 as u64) {
+        pt_ok = false
+    }
+    klog_dec("[heap3] pte ok=", bool2u64(pt_ok))
+    if pt_ok == false {
+        ok = false
+    }
+    sched_reap_done()
+    let after: u64 = pmm_free_count()
+    klog_dec("[heap3] pmm restored ok=", bool2u64(after == baseline))
+    if after != baseline {
+        ok = false
+    }
+    klog_dec("[heap3] test ok=", bool2u64(ok))
+    serial_write("[heap3] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

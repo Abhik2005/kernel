@@ -1,0 +1,110 @@
+// sig_test.vl — signals + waitpid test (ROADMAP T40, gap 8.4).
+//
+// Launches USER_J.ELF (tests/user_sig.vl, LBA640) as thread 1 in
+// its own AS. The user program self-delivers SIGUSR1 to a handler
+// (frame + restorer + sigreturn), ignores SIGALRM, checks
+// waitpid/ECHILD, stops itself with SIGSTOP, and finally dies by
+// default SIGTERM. Main drives the other half through the kernel
+// helpers: sys_waitpid(WUNTRACED) observes the stopped child,
+// sig_send(SIGCONT) resumes it, sys_waitpid (blocking) collects
+// the signal-death status and reaps; afterwards kill reports
+// ESRCH and a second waitpid reports ECHILD.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo signals test (T40) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let cr3: u64 = sched_new_address_space(1 as u64)
+    if cr3 == (0 as u64) {
+        ok = false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_at(640 as u32, elf_size_at(18 as u32))
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    if loaded == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    klog_dec("[sig] load ok=", bool2u64(loaded))
+    serial_write("[sig] program launched\r\n")
+    mut kst: [1]u64
+    let kst_ptr: @u64 = @kst[0]
+    let kstp: u64 = kst_ptr as u64
+    // Wait (WUNTRACED) for the child to stop itself.
+    mut wpid: i64 = 0 as i64
+    mut guard: u64 = 0 as u64
+    loop guard < (6000 as u64) and wpid == (0 as i64) {
+        wpid = sys_waitpid(-1 as i64, kstp, (1 as u64) | (2 as u64), false)
+        if wpid == (0 as i64) {
+            sched_sleep(10 as u64)
+        }
+        guard += 1
+    }
+    let stopped_ok: bool = wpid == (1 as i64) and (kst[0] & (255 as u64)) == (127 as u64) and ((kst[0] >> (8 as u64)) & (255 as u64)) == (19 as u64)
+    klog_dec("[sig] stopped ok=", bool2u64(stopped_ok))
+    serial_write("[sig] sending SIGCONT\r\n")
+    let kr: i64 = sig_send(1 as i64, 18 as u64)
+    let cont_ok: bool = kr == (0 as i64)
+    // Blocking waitpid collects the SIGTERM death and reaps.
+    let wpid2: i64 = sys_waitpid(-1 as i64, kstp, 0 as u64, false)
+    let died_ok: bool = wpid2 == (1 as i64) and (kst[0] & (127 as u64)) == (15 as u64)
+    klog_dec("[sig] cont ok=", bool2u64(cont_ok))
+    klog_dec("[sig] died ok=", bool2u64(died_ok))
+    if stopped_ok == false or cont_ok == false or died_ok == false {
+        ok = false
+    }
+    // After reap: kill -> ESRCH, waitpid -> ECHILD (both -1).
+    let kr2: i64 = sig_send(1 as i64, 10 as u64)
+    let wpid3: i64 = sys_waitpid(-1 as i64, kstp, 1 as u64, false)
+    let gone_ok: bool = kr2 == (-1 as i64) and wpid3 == (-1 as i64)
+    klog_dec("[sig] reaped ok=", bool2u64(gone_ok))
+    if gone_ok == false {
+        ok = false
+    }
+    klog_dec("[sig] test ok=", bool2u64(ok))
+    serial_write("[sig] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

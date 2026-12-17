@@ -1,0 +1,48 @@
+// user_sys.vl — extended syscall ABI user program (ROADMAP T37).
+//
+// Exercises the canonical dispatcher (src/arch/x86_64/syscall.vl):
+// write_fd to stderr, getpid, time, open-missing + errno (ENOENT),
+// read on bad fd + errno (EBADF), stdin read of one byte seeded by
+// the kernel test via COM1 loopback, yield, and sleep. Distinct
+// exit codes per check: 60 = all pass, 61..68 = the failing check.
+
+
+
+
+
+
+
+use "userlib.vl"
+act _start() -> void {
+    mut buf: [16]u8
+    let w: u64 = sys_write_fd(2 as u64, "SYSERR\n", 7 as u64)
+    check(w == (7 as u64), 61 as u64)
+    let pid: u64 = sys_gen(9 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(pid == (1 as u64), 62 as u64)
+    let t: u64 = sys_gen(8 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(t > (946684800 as u64), 63 as u64)
+    let fd: i64 = sys_open("NOPE.TXT", 8 as u64)
+    check(fd < (0 as i64), 64 as u64)
+    let e1: u64 = sys_gen(11 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(e1 == (2 as u64), 64 as u64)
+    let r1: u64 = sys_read(99 as i64, @buf[0], 1 as u64)
+    check(r1 == ((0 as u64) - (1 as u64)), 65 as u64)
+    let e2: u64 = sys_gen(11 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(e2 == (9 as u64), 65 as u64)
+    mut got: u64 = 0 as u64
+    mut tries: u64 = 0 as u64
+    loop tries < (500 as u64) and got == (0 as u64) {
+        let n: u64 = sys_read(0 as i64, @buf[0], 1 as u64)
+        if n == (1 as u64) {
+            got = buf[0] as u64
+        } else {
+            sys_gen(6 as u64, 0 as u64, 0 as u64, 0 as u64)
+        }
+        tries += 1
+    }
+    check(got == (120 as u64), 66 as u64)
+    check(sys_gen(6 as u64, 0 as u64, 0 as u64, 0 as u64) == (0 as u64), 67 as u64)
+    check(sys_gen(7 as u64, 20 as u64, 0 as u64, 0 as u64) == (0 as u64), 68 as u64)
+    user_puts("user_sys ok\n")
+    sys_exit(60 as u64)
+}

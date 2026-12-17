@@ -1,0 +1,60 @@
+// rtc_test.vl — RTC + HPET test (ROADMAP T46, gap 10.5).
+//
+// Verifies the consolidated RTC driver (sane epoch + calendar
+// fields from the CMOS clock) and HPET discovery/counter
+// (present on q35, plausible frequency, counter advancing).
+// Runs with -machine q35 in run_all (i440fx also exposes an
+// HPET table in current QEMU; the driver logs either way).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/drivers/rtc.vl"
+use "../src/drivers/hpet.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo RTC+HPET test (T46) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let epoch: u64 = rtc_epoch()
+    rtc_init_log()
+    let rtc_ok: bool = epoch >= (1704067200 as u64) and epoch < (4102444800 as u64) and rtc_year() >= (2024 as u64) and rtc_year() <= (2100 as u64) and rtc_month() >= (1 as u64) and rtc_month() <= (12 as u64) and rtc_day() >= (1 as u64) and rtc_day() <= (31 as u64) and rtc_hour() < (24 as u64) and rtc_minute() < (60 as u64) and rtc_second() < (61 as u64)
+    klog_dec("[rtc] fields ok=", bool2u64(rtc_ok))
+    if rtc_ok == false {
+        ok = false
+    }
+    let hok: bool = hpet_init()
+    let hz: u64 = hpet_hz()
+    let hz_ok: bool = hz >= (1000000 as u64) and hz <= (1000000000 as u64)
+    // Counter must advance between reads (spin with a guard).
+    let t0: u64 = hpet_ticks()
+    mut t1: u64 = t0
+    mut guard: u64 = 0 as u64
+    loop guard < (20000000 as u64) and t1 == t0 {
+        t1 = hpet_ticks()
+        guard += 1
+    }
+    let adv_ok: bool = hok and t1 != t0
+    klog_dec("[rtc] hpet hz ok=", bool2u64(hz_ok))
+    klog_dec("[rtc] hpet advances ok=", bool2u64(adv_ok))
+    if hz_ok == false or adv_ok == false {
+        ok = false
+    }
+    klog_dec("[rtc] test ok=", bool2u64(ok))
+    serial_write("[rtc] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

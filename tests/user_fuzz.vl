@@ -1,0 +1,27 @@
+// user_fuzz.vl — bad-pointer syscall probes (ROADMAP T58).
+//
+// Every call must fail cleanly with -1/EFAULT (14) instead of
+// faulting the kernel: write to a low pointer, open/read with
+// bad buffers, spawn with a bad path pointer. Exits 140
+// (141..144 per failing probe).
+use "userlib.vl"
+
+act _start() -> void {
+    mut buf: [16]u8
+    let bad: u64 = 4096 as u64
+    let w: u64 = sys_write_ptr(bad as @u8, 4 as u64)
+    check(w == ((0 as u64) - (1 as u64)), 141 as u64)
+    check(sys_errno() == (14 as u64), 141 as u64)
+    let fd: i64 = sys_open(bad as @u8 as string, 8 as u64)
+    check(fd < (0 as i64), 142 as u64)
+    check(sys_errno() == (14 as u64), 142 as u64)
+    let r: u64 = sys_read(0 as i64, bad as @u8, 1 as u64)
+    check(r == ((0 as u64) - (1 as u64)), 143 as u64)
+    check(sys_errno() == (14 as u64), 143 as u64)
+    let sp: u64 = sys_spawn(bad as @u8 as string, 8 as u64)
+    check(sp == ((0 as u64) - (1 as u64)), 144 as u64)
+    check(sys_errno() == (14 as u64), 144 as u64)
+    check(buf[0] == (0 as u8), 140 as u64)
+    user_puts("user_fuzz ok\n")
+    sys_exit(140 as u64)
+}

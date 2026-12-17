@@ -1,0 +1,156 @@
+// rtc.vl — CMOS RTC clock (ROADMAP T46, gap 10.5).
+//
+// Single full-date RTC reader (replaces the three historical
+// copies in apic.vl/vfs.vl/syscall.vl). Polls wait out the
+// update-in-progress bit, honour BCD/binary and 12/24-hour
+// modes, and double-read until the seconds value is stable.
+// rtc_epoch() is the wall clock used by VFS mtimes and the
+// time syscall; rtc_seconds60() is the cheap seconds-of-minute
+// edge detector for LAPIC calibration (T15).
+use "serial.vl"
+
+mut g_rtc_year: u64 = 0 as u64
+mut g_rtc_mon: u64 = 0 as u64
+mut g_rtc_day: u64 = 0 as u64
+mut g_rtc_hour: u64 = 0 as u64
+mut g_rtc_min: u64 = 0 as u64
+mut g_rtc_sec: u64 = 0 as u64
+
+act rtc_reg(reg: u8) -> u64 {
+    outb(0x70 as u16, reg)
+    return inb(0x71 as u16) as u64
+}
+
+act rtc_bcd(v: u64) -> u64 {
+    return ((v >> (4 as u64)) * (10 as u64)) + (v & (15 as u64))
+}
+
+act rtc_wait_uip() -> void {
+    mut guard: u64 = 0 as u64
+    mut a: u8 = 0 as u8
+    loop (a & (0x80 as u8)) != (0 as u8) and guard < (1000000 as u64) {
+        outb(0x70 as u16, 0x0A as u8)
+        a = inb(0x71 as u16)
+        guard += 1
+    }
+}
+
+// One full poll into the g_rtc_* globals.
+act rtc_poll() -> void {
+    rtc_wait_uip()
+    let b: u64 = rtc_reg(0x0B as u8)
+    let binary: bool = (b & (4 as u64)) != (0 as u64)
+    let h24: bool = (b & (2 as u64)) != (0 as u64)
+    let sec_raw: u64 = rtc_reg(0x00 as u8)
+    let min_raw: u64 = rtc_reg(0x02 as u8)
+    let hour_raw: u64 = rtc_reg(0x04 as u8)
+    let day_raw: u64 = rtc_reg(0x07 as u8)
+    let mon_raw: u64 = rtc_reg(0x08 as u8)
+    let yr_raw: u64 = rtc_reg(0x09 as u8)
+    mut sec: u64 = sec_raw
+    mut minute: u64 = min_raw
+    mut hour: u64 = hour_raw & (127 as u64)
+    mut day: u64 = day_raw
+    mut mon: u64 = mon_raw
+    mut yr: u64 = yr_raw
+    if binary == false {
+        sec = rtc_bcd(sec)
+        minute = rtc_bcd(minute)
+        hour = rtc_bcd(hour)
+        day = rtc_bcd(day)
+        mon = rtc_bcd(mon)
+        yr = rtc_bcd(yr)
+    }
+    if h24 == false {
+        let pm: bool = (hour_raw & (128 as u64)) != (0 as u64)
+        if pm and hour < (12 as u64) {
+            hour += 12 as u64
+        }
+        if pm == false and hour == (12 as u64) {
+            hour = 0 as u64
+        }
+    }
+    g_rtc_sec = sec
+    g_rtc_min = minute
+    g_rtc_hour = hour
+    g_rtc_day = day
+    g_rtc_mon = mon
+    g_rtc_year = (2000 as u64) + yr
+}
+
+// Days-from-civil (Howard Hinnant's algorithm); y >= 2000 here.
+act rtc_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    mut y: i64 = y0
+    if m <= (2 as i64) {
+        y -= 1
+    }
+    let era: i64 = y / (400 as i64)
+    let yoe: i64 = y - era * (400 as i64)
+    mut mp: i64 = m - (3 as i64)
+    if m <= (2 as i64) {
+        mp = m + (9 as i64)
+    }
+    let doy: i64 = ((153 as i64) * mp + (2 as i64)) / (5 as i64) + d - (1 as i64)
+    let doe: i64 = yoe * (365 as i64) + yoe / (4 as i64) - yoe / (100 as i64) + doy
+    return era * (146097 as i64) + doe - (719468 as i64)
+}
+
+view act rtc_year() -> u64 {
+    return g_rtc_year
+}
+
+view act rtc_month() -> u64 {
+    return g_rtc_mon
+}
+
+view act rtc_day() -> u64 {
+    return g_rtc_day
+}
+
+view act rtc_hour() -> u64 {
+    return g_rtc_hour
+}
+
+view act rtc_minute() -> u64 {
+    return g_rtc_min
+}
+
+view act rtc_second() -> u64 {
+    return g_rtc_sec
+}
+
+// Epoch seconds from a stable double-read of the RTC.
+view act rtc_epoch() -> u64 {
+    mut prev: u64 = (0 as u64) - (1 as u64)
+    mut tries: u64 = 0 as u64
+    loop tries < (16 as u64) {
+        rtc_poll()
+        if g_rtc_sec == prev {
+            tries = 16 as u64
+        } else {
+            prev = g_rtc_sec
+            tries += 1
+        }
+    }
+    let days: i64 = rtc_days_from_civil(g_rtc_year as i64, g_rtc_mon as i64, g_rtc_day as i64)
+    return ((days as u64) * (86400 as u64)) + g_rtc_hour * (3600 as u64) + g_rtc_min * (60 as u64) + g_rtc_sec
+}
+
+// Cheap seconds-of-minute (0..59) for RTC-edge calibration.
+view act rtc_seconds60() -> u64 {
+    rtc_wait_uip()
+    let b: u64 = rtc_reg(0x0B as u8)
+    let s: u64 = rtc_reg(0x00 as u8)
+    if (b & (4 as u64)) == (0 as u64) {
+        return rtc_bcd(s)
+    }
+    return s
+}
+
+view act rtc_init_log() -> void {
+    let e: u64 = rtc_epoch()
+    klog_dec("[rtc] epoch=", e)
+    klog_dec("[rtc] year=", g_rtc_year)
+    klog_dec("[rtc] month=", g_rtc_mon)
+    klog_dec("[rtc] day=", g_rtc_day)
+}

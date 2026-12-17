@@ -1,0 +1,58 @@
+// sched_pic_test.vl — preemptive scheduling on the PIC/PIT path (T1).
+//
+// Same 3-thread round-robin as sched_test.vl but WITHOUT
+// apic_enable(): interrupts arrive via the 8259 PIC + PIT from
+// cpu_install, and the scheduler must never touch LAPIC MMIO
+// (lapic_id() falls back to CPU 0, GAS swap gates on the APIC flag).
+// Regression target for gap 3.1: enabling the scheduler in a
+// PIC-only boot previously #PF'd reading 0xFEE00020.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+mut g_count_main: u64 = 0 as u64
+mut g_count_a: u64 = 0 as u64
+mut g_count_b: u64 = 0 as u64
+
+act thread_a() -> void {
+    loop {
+        g_count_a += 1
+        if g_count_a % (500000 as u64) == (0 as u64) {
+            klog_dec("[thread A] laps=", g_count_a)
+        }
+    }
+}
+
+act thread_b() -> void {
+    loop {
+        g_count_b += 1
+        if g_count_b % (500000 as u64) == (0 as u64) {
+            klog_dec("[thread B] laps=", g_count_b)
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo PIC sched test (T1) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    let fa: act() -> void = thread_a
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_b
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(3 as u64)
+    asm("sti")
+    serial_write("[pic] scheduler on PIT path (no APIC)\r\n")
+
+    loop {
+        g_count_main += 1
+        if g_count_main % (2000000 as u64) == (0 as u64) {
+            klog_dec("[thread MAIN] laps=", g_count_main)
+        }
+    }
+}

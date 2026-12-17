@@ -1,0 +1,439 @@
+// heap.vl — slab heap over the PMM (ROADMAP M4).
+//
+// Four size classes (32/128/512/2048 bytes), each slab is one PMM
+// page: bytes [0..8) magic, [8..16) class index, [16..24) chunk size,
+// then equal chunks linked through their first u64 when free.
+// Per-class free-list heads live in GAS heap_meta (cpu_data.S):
+// stride 32 bytes = slots [head, chunk_size, slab_count, reserved].
+// heap_free validates the slab magic and detects double frees by
+// walking the class free list (fail-stop, like the PMM). Allocation
+// failure (PMM exhausted) returns 0 — never a corrupt pointer.
+// T25: a global heap spinlock (flags-save, heap->pmm lock order)
+// serializes alloc/free; fully-free slabs are unlinked and their
+// page returned to the PMM (slab header slot+24 = free-chunk count).
+use "../drivers/serial.vl"
+use "pmm.vl"
+
+extern act heap_meta_base() -> u64
+
+act heap_halt(msg: string) -> void {
+    asm("cli")
+    serial_write(msg)
+    loop {
+        asm("hlt")
+    }
+}
+
+act heap_magic() -> u64 {
+    return 0x485045535347 as u64
+}
+
+// Global heap lock (T25): same flags-save/xchg pattern as the PMM
+// lock (separate word: alloc nests pmm_lock inside slab_carve, so
+// ordering is heap -> pmm; the PMM never takes the heap lock).
+mut g_heap_lock: u64 = 0 as u64
+
+act heap_lock_acquire() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    mut held: bool = false
+    loop held == false {
+        mut want: u64 = 1 as u64
+        asm("lock xchg %0, (%1)" : "+r"(want) : "r"(@g_heap_lock) : "memory")
+        if want == (0 as u64) {
+            held = true
+        } else {
+            asm("pause" ::: "memory")
+        }
+    }
+    return flags
+}
+
+act heap_lock_release(flags: u64) -> void {
+    asm("" ::: "memory")
+    volatile_write(@g_heap_lock, 0 as u64)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+}
+
+act class_chunk_size(cls: u64) -> u64 {
+    if cls == (0 as u64) { return 32 as u64 }
+    if cls == (1 as u64) { return 128 as u64 }
+    if cls == (2 as u64) { return 512 as u64 }
+    return 2048 as u64
+}
+
+act class_for_size(size: u64) -> i64 {
+    if size <= (32 as u64) { return 0 as i64 }
+    if size <= (128 as u64) { return 1 as i64 }
+    if size <= (512 as u64) { return 2 as i64 }
+    if size <= (2048 as u64) { return 3 as i64 }
+    return -1 as i64
+}
+
+act meta_slot(cls: u64, slot: u64) -> @u64 {
+    let base: u64 = heap_meta_base()
+    return (base + cls * (32 as u64) + slot * (8 as u64)) as @u64
+}
+
+act meta_read(cls: u64, slot: u64) -> u64 {
+    return volatile_read(meta_slot(cls, slot))
+}
+
+act meta_write(cls: u64, slot: u64, val: u64) -> void {
+    volatile_write(meta_slot(cls, slot), val)
+}
+
+act slab_carve(cls: u64) -> u64 {
+    let chunk: u64 = class_chunk_size(cls)
+    let slab: u64 = pmm_alloc_page()
+    if slab == (0 as u64) {
+        return 0 as u64
+    }
+    volatile_write(slab as @u64, heap_magic())
+    volatile_write((slab + (8 as u64)) as @u64, cls)
+    volatile_write((slab + (16 as u64)) as @u64, chunk)
+    volatile_write((slab + (24 as u64)) as @u64, ((4096 as u64) / chunk) - (1 as u64))
+    mut off: u64 = chunk
+    loop off + chunk <= (4096 as u64) {
+        let cur: u64 = slab + off
+        mut next: u64 = 0 as u64
+        if off + chunk + chunk <= (4096 as u64) {
+            next = slab + off + chunk
+        }
+        volatile_write(cur as @u64, next)
+        off += chunk
+    }
+    meta_write(cls, 2 as u64, meta_read(cls, 2 as u64) + (1 as u64))
+    return slab + chunk
+}
+
+// --- Buddy arena for large objects (T29/gap 5.6) -----------------------------
+// 512-page arena (one PMM contig at init), orders 0..9 (1..512
+// pages). Each block's first page is a header page: qword0 =
+// MAGIC | order<<32 | used<<40, qword1 = requested size (used
+// blocks) or free-list next pointer (free blocks). Data starts at
+// block+4096, so large pointers are page-aligned — slab chunks
+// never are, which is how heap_free tells the paths apart. Splits
+// push right buddies onto lower-order lists; frees coalesce with
+// free same-order buddies. All ops run under g_heap_lock.
+mut g_buddy_base: u64 = 0 as u64
+
+act buddy_head(order: u64) -> @u64 {
+    return (heap_meta_base() + (128 as u64) + order * (8 as u64)) as @u64
+}
+
+act buddy_write_hdr(block: u64, order: u64, used: bool) -> void {
+    mut v: u64 = (0x42554444 as u64) | (order << (32 as u64))
+    if used {
+        v = v | ((1 as u64) << (40 as u64))
+    }
+    volatile_write(block as @u64, v)
+}
+
+act buddy_push(block: u64, order: u64) -> void {
+    buddy_write_hdr(block, order, false)
+    volatile_write((block + (8 as u64)) as @u64, volatile_read(buddy_head(order)))
+    volatile_write(buddy_head(order), block)
+}
+
+act buddy_pop(order: u64) -> u64 {
+    let h: u64 = volatile_read(buddy_head(order))
+    if h == (0 as u64) {
+        return 0 as u64
+    }
+    volatile_write(buddy_head(order), volatile_read((h + (8 as u64)) as @u64))
+    return h
+}
+
+act buddy_unlink(block: u64, order: u64) -> bool {
+    mut prev: u64 = 0 as u64
+    mut cur: u64 = volatile_read(buddy_head(order))
+    mut guard: u64 = 0 as u64
+    loop cur != (0 as u64) {
+        let nxt: u64 = volatile_read((cur + (8 as u64)) as @u64)
+        if cur == block {
+            if prev == (0 as u64) {
+                volatile_write(buddy_head(order), nxt)
+            } else {
+                volatile_write((prev + (8 as u64)) as @u64, nxt)
+            }
+            return true
+        }
+        prev = cur
+        cur = nxt
+        guard += 1
+        if guard > (100000 as u64) {
+            return false
+        }
+    }
+    return false
+}
+
+act buddy_init() -> void {
+    if g_buddy_base != (0 as u64) {
+        return
+    }
+    let arena: u64 = pmm_alloc_contig(512 as u64)
+    if arena == (0 as u64) {
+        serial_write("[heap] buddy arena OOM (large allocs disabled)\r\n")
+        return
+    }
+    g_buddy_base = arena
+    mut o: u64 = 0 as u64
+    loop o < (10 as u64) {
+        volatile_write(buddy_head(o), 0 as u64)
+        o += 1
+    }
+    buddy_push(arena, 9 as u64)
+    serial_write("[heap] buddy arena ready (512 pages)\r\n")
+}
+
+act buddy_alloc_order(order: u64) -> u64 {
+    mut o: u64 = order
+    mut block: u64 = 0 as u64
+    loop o < (10 as u64) and block == (0 as u64) {
+        block = buddy_pop(o)
+        if block == (0 as u64) {
+            o += 1
+        } else {
+            mut cur_o: u64 = o
+            loop cur_o > order {
+                cur_o -= 1
+                let half: u64 = block + ((1 as u64) << (cur_o + (12 as u64)))
+                buddy_push(half, cur_o)
+                buddy_write_hdr(block, cur_o + (1 as u64), false)
+            }
+            buddy_write_hdr(block, order, true)
+        }
+    }
+    return block
+}
+
+act heap_large_alloc(size: u64) -> u64 {
+    if g_buddy_base == (0 as u64) {
+        return 0 as u64
+    }
+    let need: u64 = (1 as u64) + ((size + (4095 as u64)) / (4096 as u64))
+    mut order: u64 = 0 as u64
+    mut cap: u64 = 1 as u64
+    loop cap < need and order < (9 as u64) {
+        cap *= (2 as u64)
+        order += 1
+    }
+    if cap < need {
+        serial_write("[heap] large alloc exceeds buddy arena\r\n")
+        return 0 as u64
+    }
+    let flags: u64 = heap_lock_acquire()
+    let block: u64 = buddy_alloc_order(order)
+    if block == (0 as u64) {
+        heap_lock_release(flags)
+        serial_write("[heap] large alloc failed (buddy arena full)\r\n")
+        return 0 as u64
+    }
+    volatile_write((block + (8 as u64)) as @u64, size)
+    heap_lock_release(flags)
+    return block + (4096 as u64)
+}
+
+// Caller holds g_heap_lock. Validates header, poisons the data
+// area, coalesces with free buddies, and pushes the merged block.
+act heap_large_free(addr: u64) -> void {
+    let block0: u64 = addr - (4096 as u64)
+    let arena_end: u64 = g_buddy_base + (2097152 as u64)
+    if block0 < g_buddy_base or block0 >= arena_end or (block0 & (4095 as u64)) != (0 as u64) {
+        serial_write("[heap] bad free: large ptr outside arena\r\n")
+        heap_halt("[heap] halted: bad free\r\n")
+    }
+    let hdr: u64 = volatile_read(block0 as @u64)
+    if (hdr & (0xFFFFFFFF as u64)) != (0x42554444 as u64) {
+        serial_write("[heap] bad free: large header magic\r\n")
+        heap_halt("[heap] halted: bad free\r\n")
+    }
+    let used: bool = ((hdr >> (40 as u64)) & (1 as u64)) != (0 as u64)
+    if used == false {
+        serial_write("[heap] DOUBLE FREE (large) addr=")
+        klog_hex64("", addr)
+        heap_halt("[heap] halted: double free\r\n")
+    }
+    mut order: u64 = (hdr >> (32 as u64)) & (0xFF as u64)
+    let nbytes: u64 = (((1 as u64) << order) - (1 as u64)) * (4096 as u64)
+    mut poff: u64 = 0 as u64
+    loop poff + (8 as u64) <= nbytes {
+        volatile_write((addr + poff) as @u64, 0xA5A5A5A5A5A5A5A5 as u64)
+        poff += (8 as u64)
+    }
+    mut block: u64 = block0
+    mut done: bool = false
+    loop order < (9 as u64) and done == false {
+        let off: u64 = block - g_buddy_base
+        let bsz: u64 = (1 as u64) << (order + (12 as u64))
+        let buddy: u64 = g_buddy_base + (off ^ bsz)
+        let bhdr: u64 = volatile_read(buddy as @u64)
+        let bfree: bool = ((bhdr >> (40 as u64)) & (1 as u64)) == (0 as u64)
+        let border: u64 = (bhdr >> (32 as u64)) & (0xFF as u64)
+        if (bhdr & (0xFFFFFFFF as u64)) != (0x42554444 as u64) or bfree == false or border != order {
+            done = true
+        } else {
+            buddy_unlink(buddy, order)
+            if buddy < block {
+                block = buddy
+            }
+            order += 1
+        }
+    }
+    buddy_push(block, order)
+}
+
+view act heap_init() -> void {
+    mut cls: u64 = 0 as u64
+    loop cls < (4 as u64) {
+        meta_write(cls, 0 as u64, 0 as u64)
+        meta_write(cls, 1 as u64, class_chunk_size(cls))
+        meta_write(cls, 2 as u64, 0 as u64)
+        meta_write(cls, 3 as u64, 0 as u64)
+        cls += 1
+    }
+    buddy_init()
+    serial_write("[heap] ready (classes 32/128/512/2048)\r\n")
+}
+
+view act heap_alloc(size: u64) -> u64 {
+    if size == (0 as u64) {
+        return 0 as u64
+    }
+    let cls_signed: i64 = class_for_size(size)
+    if cls_signed < (0 as i64) {
+        // Large-object path (T29): buddy arena.
+        return heap_large_alloc(size)
+    }
+    let cls: u64 = cls_signed as u64
+    let flags: u64 = heap_lock_acquire()
+    mut head: u64 = meta_read(cls, 0 as u64)
+    if head == (0 as u64) {
+        head = slab_carve(cls)
+        if head == (0 as u64) {
+            heap_lock_release(flags)
+            return 0 as u64
+        }
+    }
+    let next: u64 = volatile_read(head as @u64)
+    meta_write(cls, 0 as u64, next)
+    let slab: u64 = head & ~(4095 as u64)
+    volatile_write((slab + (24 as u64)) as @u64, volatile_read((slab + (24 as u64)) as @u64) - (1 as u64))
+    heap_lock_release(flags)
+    return head
+}
+
+// Aligned allocation (T66): align must be a power of two.
+// Slab chunks are class-size aligned (chunk 0 is the slab
+// header block); larger alignments route to the buddy arena,
+// whose payloads are 4096-aligned. align > 4096 returns 0.
+view act heap_alloc_align(size: u64, align: u64) -> u64 {
+    if size == (0 as u64) {
+        return 0 as u64
+    }
+    if align == (0 as u64) {
+        return heap_alloc(size)
+    }
+    if (align & (align - (1 as u64))) != (0 as u64) {
+        return 0 as u64
+    }
+    let cls_signed: i64 = class_for_size(size)
+    if cls_signed >= (0 as i64) and align <= class_chunk_size(cls_signed as u64) {
+        return heap_alloc(size)
+    }
+    if align <= (4096 as u64) {
+        return heap_large_alloc(size)
+    }
+    return 0 as u64
+}
+
+view act heap_free(addr: u64) -> void {
+    if addr == (0 as u64) {
+        return
+    }
+    let flags: u64 = heap_lock_acquire()
+    if (addr & (4095 as u64)) == (0 as u64) {
+        // Page-aligned: large buddy object (slab chunks never are).
+        heap_large_free(addr)
+        heap_lock_release(flags)
+        return
+    }
+    let slab: u64 = addr & ~(4095 as u64)
+    if addr == slab {
+        serial_write("[heap] bad free: slab header chunk\r\n")
+        heap_halt("[heap] halted: bad free\r\n")
+    }
+    let magic: u64 = volatile_read(slab as @u64)
+    if magic != heap_magic() {
+        serial_write("[heap] bad free: bad slab magic\r\n")
+        klog_hex64("  addr=", addr)
+        heap_halt("[heap] halted: bad free\r\n")
+    }
+    let cls: u64 = volatile_read((slab + (8 as u64)) as @u64)
+    if cls >= (4 as u64) {
+        serial_write("[heap] bad free: corrupt class\r\n")
+        heap_halt("[heap] halted: bad free\r\n")
+    }
+    mut cur: u64 = meta_read(cls, 0 as u64)
+    mut guard: u64 = 0 as u64
+    loop cur != (0 as u64) {
+        if cur == addr {
+            serial_write("[heap] DOUBLE FREE addr=")
+            klog_hex64("", addr)
+            heap_halt("[heap] halted: double free\r\n")
+        }
+        cur = volatile_read(cur as @u64)
+        guard += 1
+        if guard > (1000000 as u64) {
+            heap_halt("[heap] halted: corrupt free list\r\n")
+        }
+    }
+    let chunk: u64 = volatile_read((slab + (16 as u64)) as @u64)
+    // Poison the freed chunk payload (T29; qword 0 holds the
+    // free-list link, so poisoning starts at +8). Done before the
+    // slab-return decision so returned slabs are poisoned too.
+    mut poff: u64 = 8 as u64
+    loop poff < chunk {
+        volatile_write((addr + poff) as @u64, 0xA5A5A5A5A5A5A5A5 as u64)
+        poff += (8 as u64)
+    }
+    let total: u64 = ((4096 as u64) / chunk) - (1 as u64)
+    let fc: u64 = volatile_read((slab + (24 as u64)) as @u64) + (1 as u64)
+    volatile_write((slab + (24 as u64)) as @u64, fc)
+    if fc >= total {
+        // Slab fully free (T25): unlink its chunks from the class
+        // free list (the chunk being freed is not yet linked),
+        // poison the header, and return the page to the PMM.
+        mut prev: u64 = 0 as u64
+        mut cur2: u64 = meta_read(cls, 0 as u64)
+        mut guard2: u64 = 0 as u64
+        loop cur2 != (0 as u64) {
+            let nxt: u64 = volatile_read(cur2 as @u64)
+            if (cur2 & ~(4095 as u64)) == slab {
+                if prev == (0 as u64) {
+                    meta_write(cls, 0 as u64, nxt)
+                } else {
+                    volatile_write(prev as @u64, nxt)
+                }
+            } else {
+                prev = cur2
+            }
+            cur2 = nxt
+            guard2 += 1
+            if guard2 > (1000000 as u64) {
+                heap_halt("[heap] halted: corrupt free list\r\n")
+            }
+        }
+        volatile_write(slab as @u64, 0 as u64)
+        meta_write(cls, 2 as u64, meta_read(cls, 2 as u64) - (1 as u64))
+        pmm_free_page(slab)
+        heap_lock_release(flags)
+        return
+    }
+    volatile_write(addr as @u64, meta_read(cls, 0 as u64))
+    meta_write(cls, 0 as u64, addr)
+    heap_lock_release(flags)
+}

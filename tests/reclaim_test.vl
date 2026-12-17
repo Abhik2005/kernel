@@ -1,0 +1,219 @@
+// reclaim_test.vl — page-table/AS/slab reclamation test (T25, gap 5.3).
+//
+// Exact PMM free-count accounting (pmm_free_count baselines):
+//   unmap: mapping 43 pages into a fresh PML4 slot allocates
+//     PDPT+PD+2xPT (4 tables); unmapping the first PT's 40 pages
+//     returns exactly that PT; unmapping the rest returns
+//     PT+PD+PDPT; freeing the leaves restores the baseline.
+//   AS: a thread with its own address space (sched_new_address_
+//     space) maps 10 USER pages; on reap the AS root/PDPT/PD/PT and
+//     leaves plus its PMM stack are all returned.
+//   slab: 200 class-32 allocs carve exactly 2 slabs; freeing all
+//     returns both slab pages to the PMM.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+mut g_as_ran: u64 = 0 as u64
+
+act as_thread(a: u64) -> void {
+    sched_sleep(20 as u64)
+    g_as_ran += 1
+}
+
+act wait_state(idx: u64, want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (4000 as u64) and done == false {
+        if sched_thread_state(idx) == want {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act load_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo reclamation test (T25) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    asm("sti")
+    let baseline: u64 = pmm_free_count()
+    mut leaves: [64]u64
+    // Phase U: unmap returns empty intermediate tables.
+    let va1: u64 = 0x80000000000 as u64
+    let va2: u64 = va1 + (0x200000 as u64)
+    mut li: u64 = 0 as u64
+    loop li < (43 as u64) {
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) {
+            ok = false
+        }
+        leaves[li] = pg
+        li += 1
+    }
+    mut mi: u64 = 0 as u64
+    loop mi < (40 as u64) {
+        if vmm_map(va1 + mi * (4096 as u64), leaves[mi], 3 as u64) == false {
+            ok = false
+        }
+        mi += 1
+    }
+    mut mj: u64 = 0 as u64
+    loop mj < (3 as u64) {
+        if vmm_map(va2 + mj * (4096 as u64), leaves[40 as u64 + mj], 3 as u64) == false {
+            ok = false
+        }
+        mj += 1
+    }
+    if pmm_free_count() != baseline - (47 as u64) {
+        ok = false
+    }
+    mut ui: u64 = 0 as u64
+    loop ui < (40 as u64) {
+        if vmm_unmap(va1 + ui * (4096 as u64)) == false {
+            ok = false
+        }
+        ui += 1
+    }
+    if pmm_free_count() != baseline - (46 as u64) {
+        ok = false
+    }
+    mut uj: u64 = 0 as u64
+    loop uj < (3 as u64) {
+        if vmm_unmap(va2 + uj * (4096 as u64)) == false {
+            ok = false
+        }
+        uj += 1
+    }
+    if pmm_free_count() != baseline - (43 as u64) {
+        ok = false
+    }
+    if vmm_unmap(va1) {
+        ok = false
+    }
+    mut fi: u64 = 0 as u64
+    loop fi < (43 as u64) {
+        pmm_free_page(leaves[fi])
+        fi += 1
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[reclaim] unmap ok=", bool2u64(ok))
+    // Phase D: per-thread AS destroyed on reap (cli-guarded setup so
+    // the thread cannot run before its AS is attached).
+    let base1: u64 = pmm_free_count()
+    asm("cli")
+    let fas: act(u64) -> void = as_thread
+    let ida: i64 = sched_create(fas as u64, 0 as u64, 0 as u64)
+    let root1: u64 = sched_new_address_space(1 as u64)
+    let kcr3: u64 = vmm_current_cr3()
+    if ida != (1 as i64) or root1 == (0 as u64) {
+        ok = false
+    }
+    load_cr3(root1)
+    mut di: u64 = 0 as u64
+    loop di < (10 as u64) {
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) {
+            ok = false
+        }
+        leaves[di] = pg
+        if vmm_map((0x20000000 as u64) + di * (4096 as u64), pg, 7 as u64) == false {
+            ok = false
+        }
+        di += 1
+    }
+    load_cr3(kcr3)
+    asm("sti")
+    klog_dec("[reclaim] dbg free setup=", pmm_free_count())
+    klog_dec("[reclaim] dbg base1=", base1)
+    if pmm_free_count() >= base1 {
+        ok = false
+    }
+    if ida >= (1 as i64) {
+        if wait_state(ida as u64, 3 as u64) == false {
+            ok = false
+        }
+    }
+    if g_as_ran != (1 as u64) {
+        ok = false
+    }
+    sched_reap_done()
+    klog_dec("[reclaim] dbg free post=", pmm_free_count())
+    klog_dec("[reclaim] dbg ran=", g_as_ran)
+    if ida >= (1 as i64) and sched_thread_state(ida as u64) != (0 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != base1 {
+        ok = false
+    }
+    klog_dec("[reclaim] as ok=", bool2u64(ok))
+    // Phase S: fully-free slabs return to the PMM.
+    let base2: u64 = pmm_free_count()
+    if base2 != baseline {
+        ok = false
+    }
+    mut stored: [256]u64
+    mut si: u64 = 0 as u64
+    loop si < (200 as u64) {
+        let p: u64 = heap_alloc(32 as u64)
+        if p == (0 as u64) {
+            ok = false
+        }
+        stored[si] = p
+        si += 1
+    }
+    if pmm_free_count() != base2 - (2 as u64) {
+        ok = false
+    }
+    mut sf: u64 = 0 as u64
+    loop sf < (200 as u64) {
+        heap_free(stored[sf])
+        sf += 1
+    }
+    if pmm_free_count() != base2 {
+        ok = false
+    }
+    let one: u64 = heap_alloc(32 as u64)
+    if one == (0 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != base2 - (1 as u64) {
+        ok = false
+    }
+    heap_free(one)
+    if pmm_free_count() != base2 {
+        ok = false
+    }
+    klog_dec("[reclaim] slab ok=", bool2u64(ok))
+    klog_dec("[reclaim] test ok=", bool2u64(ok))
+    serial_write("[reclaim] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

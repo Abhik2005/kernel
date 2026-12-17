@@ -1,0 +1,9 @@
+# Kernel sources are built on both Windows (MSYS2) and Linux (CI);
+# LF everywhere keeps shell scripts and GAS sources portable.
+* text=auto eol=lf
+*.img binary
+*.fd binary
+*.bin binary
+*.elf binary
+*.iso binary
+*.tar.gz binary

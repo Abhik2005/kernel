@@ -1,0 +1,195 @@
+// vfsdir_test.vl — VFS directories/permissions/timestamps (T32, gap 6.2).
+//
+// One-level directories via "DIR/FILE" flat names: mkdir, create
+// inside a real directory (missing parent refused), open by full
+// path only, chmod read/write permission enforcement at open and
+// write, mtime recorded at create and bumped by writes (RTC
+// seconds), directory rename rewriting child prefixes, and
+// non-empty directory delete refusal.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act fill_pat(dst: u64, n: u64, seed: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, ((i * (3 as u64) + seed) % (256 as u64)) as u8)
+        i += 1
+    }
+}
+
+act check_pat(dst: u64, n: u64, seed: u64) -> bool {
+    mut i: u64 = 0 as u64
+    mut good: bool = true
+    loop i < n {
+        if volatile_read((dst + i) as @u8) != (((i * (3 as u64) + seed) % (256 as u64)) as u8) {
+            good = false
+        }
+        i += 1
+    }
+    return good
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS dirs/perms test (T32) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = vfs_init()
+    heap_init()
+    if apic_enable() == false {
+        ok = false
+    }
+    sched_init(1 as u64)
+    asm("sti")
+    let bp: u64 = heap_alloc(2048 as u64)
+    if bp == (0 as u64) {
+        ok = false
+    }
+    // mkdir + create inside it; missing-parent create refused.
+    if vfs_mkdir("D1") == false {
+        ok = false
+    }
+    if vfs_mkdir("D1") {
+        ok = false
+    }
+    if vfs_open("D1") != (-1 as i64) {
+        ok = false
+    }
+    if vfs_create("DX/F.TXT", 512 as u32) != (-1 as i64) {
+        ok = false
+    }
+    let fdf: i64 = vfs_create("D1/F1.TXT", 512 as u32)
+    if fdf < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 512 as u64, 30 as u64)
+    if fdf >= (0 as i64) and vfs_write(fdf, bp, 512 as u32) != (512 as u32) {
+        ok = false
+    }
+    if fdf >= (0 as i64) {
+        vfs_close(fdf)
+    }
+    if vfs_open("F1.TXT") != (-1 as i64) {
+        ok = false
+    }
+    let fd1: i64 = vfs_open("D1/F1.TXT")
+    if fd1 < (0 as i64) {
+        ok = false
+    }
+    if fd1 >= (0 as i64) {
+        let got: u32 = vfs_read(fd1, bp, 512 as u32)
+        if got != (512 as u32) or check_pat(bp, 512 as u64, 30 as u64) == false {
+            ok = false
+        }
+        vfs_close(fd1)
+    }
+    if vfs_entry_size("D1/F1.TXT") != (512 as i64) {
+        ok = false
+    }
+    if vfs_entry_mode("D1/F1.TXT") != (420 as i64) {
+        ok = false
+    }
+    klog_dec("[vfsdir] dirs ok=", bool2u64(ok))
+    // Permissions: 0o200 (write-only) blocks open; 0o400 (read-only)
+    // opens but refuses writes; 0o644 allows both again.
+    if vfs_chmod("D1/F1.TXT", 128 as u32) == false {
+        ok = false
+    }
+    if vfs_open("D1/F1.TXT") != (-1 as i64) {
+        ok = false
+    }
+    if vfs_chmod("D1/F1.TXT", 256 as u32) == false {
+        ok = false
+    }
+    let fd2: i64 = vfs_open("D1/F1.TXT")
+    if fd2 < (0 as i64) {
+        ok = false
+    }
+    if fd2 >= (0 as i64) {
+        fill_pat(bp, 16 as u64, 30 as u64)
+        if vfs_write(fd2, bp, 16 as u32) != (0 as u32) {
+            ok = false
+        }
+        vfs_close(fd2)
+    }
+    if vfs_chmod("D1/F1.TXT", 420 as u32) == false {
+        ok = false
+    }
+    let fd3: i64 = vfs_open("D1/F1.TXT")
+    if fd3 >= (0 as i64) {
+        fill_pat(bp, 16 as u64, 30 as u64)
+        if vfs_write(fd3, bp, 16 as u32) != (16 as u32) {
+            ok = false
+        }
+        vfs_close(fd3)
+    } else {
+        ok = false
+    }
+    klog_dec("[vfsdir] perms ok=", bool2u64(ok))
+    // Timestamps: mtime bumps after a later write (RTC seconds).
+    let m1: u64 = vfs_entry_mtime("D1/F1.TXT")
+    sched_sleep(250 as u64)
+    let fd4: i64 = vfs_open("D1/F1.TXT")
+    if fd4 >= (0 as i64) {
+        fill_pat(bp, 16 as u64, 30 as u64)
+        if vfs_write(fd4, bp, 16 as u32) != (16 as u32) {
+            ok = false
+        }
+        vfs_close(fd4)
+    } else {
+        ok = false
+    }
+    let m2: u64 = vfs_entry_mtime("D1/F1.TXT")
+    if m2 <= m1 {
+        ok = false
+    }
+    klog_dec("[vfsdir] mtime ok=", bool2u64(ok))
+    // Directory rename rewrites child paths; non-empty delete refused.
+    if vfs_rename("D1", "D2") == false {
+        ok = false
+    }
+    if vfs_open("D1/F1.TXT") != (-1 as i64) {
+        ok = false
+    }
+    let fd5: i64 = vfs_open("D2/F1.TXT")
+    if fd5 < (0 as i64) {
+        ok = false
+    }
+    if fd5 >= (0 as i64) {
+        let got5: u32 = vfs_read(fd5, bp, 512 as u32)
+        if got5 != (512 as u32) or check_pat(bp, 512 as u64, 30 as u64) == false {
+            ok = false
+        }
+        vfs_close(fd5)
+    }
+    if vfs_delete("D2") {
+        ok = false
+    }
+    if vfs_delete("D2/F1.TXT") == false {
+        ok = false
+    }
+    if vfs_delete("D2") == false {
+        ok = false
+    }
+    if vfs_entry_mode("D2") != (-1 as i64) {
+        ok = false
+    }
+    klog_dec("[vfsdir] test ok=", bool2u64(ok))
+    serial_write("[vfsdir] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

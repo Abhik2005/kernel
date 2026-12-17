@@ -1,0 +1,110 @@
+// diskfull_test.vl — disk-full behaviour test (ROADMAP T75).
+//
+// Fills the volume with 64 KiB files until allocation fails,
+// verifies the failure is clean (earlier files still readable,
+// filesystem still mounts), deletes one file, and verifies a
+// new create succeeds again in the freed extent.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act fill_name(dst: u64, n: u64) -> u64 {
+    volatile_write(dst as @u8, 70 as u8)
+    volatile_write((dst + (1 as u64)) as @u8, 73 as u8)
+    volatile_write((dst + (2 as u64)) as @u8, 76 as u8)
+    volatile_write((dst + (3 as u64)) as @u8, 76 as u8)
+    volatile_write((dst + (4 as u64)) as @u8, (48 as u8) + ((n / (10 as u64)) as u8))
+    volatile_write((dst + (5 as u64)) as @u8, (48 as u8) + ((n % (10 as u64)) as u8))
+    volatile_write((dst + (6 as u64)) as @u8, 0 as u8)
+    return 6 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo disk-full test (T75) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = vfs_init()
+    heap_init()
+    let bp: u64 = heap_alloc(512 as u64)
+    let namebuf: u64 = heap_alloc(64 as u64)
+    if bp == (0 as u64) or namebuf == (0 as u64) {
+        ok = false
+    }
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((bp + i) as @u8, 0x77 as u8)
+        i += 1
+    }
+    mut made: u64 = 0 as u64
+    mut full: bool = false
+    mut n: u64 = 0 as u64
+    loop n < (40 as u64) and full == false {
+        let nl: u64 = fill_name(namebuf, n)
+        let fd: i64 = vfs_create_buf(namebuf as @u8, nl, 65536 as u32)
+        if fd < (0 as i64) {
+            full = true
+        } else {
+            mut w: u64 = 0 as u64
+            mut wok: bool = true
+            loop w < (128 as u64) {
+                if vfs_write(fd, bp, 512 as u32) != (512 as u32) {
+                    wok = false
+                }
+                w += 1
+            }
+            vfs_close(fd)
+            if wok {
+                made += 1
+            } else {
+                full = true
+            }
+        }
+        n += 1
+    }
+    klog_dec("[diskfull] files made=", made)
+    let filled_ok: bool = full and made >= (8 as u64)
+    klog_dec("[diskfull] filled ok=", bool2u64(filled_ok))
+    if filled_ok == false {
+        ok = false
+    }
+    // Earlier files still readable, FS still consistent.
+    let nl0: u64 = fill_name(namebuf, 0 as u64)
+    let f0: i64 = vfs_open_buf(namebuf as @u8, nl0)
+    let survives: bool = f0 >= (0 as i64)
+    if f0 >= (0 as i64) {
+        vfs_close(f0)
+    }
+    klog_dec("[diskfull] survives ok=", bool2u64(survives))
+    if survives == false {
+        ok = false
+    }
+    // Delete one file (FILL00) and create again in the hole.
+    let del_ok: bool = vfs_delete_buf(namebuf as @u8, nl0)
+    let nl1: u64 = fill_name(namebuf, 39 as u64)
+    let f1: i64 = vfs_create_buf(namebuf as @u8, nl1, 65536 as u32)
+    let reuse_ok: bool = del_ok and f1 >= (0 as i64)
+    if f1 >= (0 as i64) {
+        vfs_close(f1)
+    }
+    klog_dec("[diskfull] reuse ok=", bool2u64(reuse_ok))
+    if reuse_ok == false {
+        ok = false
+    }
+    klog_dec("[diskfull] test ok=", bool2u64(ok))
+    serial_write("[diskfull] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

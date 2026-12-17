@@ -1,0 +1,126 @@
+// blk.vl — block-device abstraction (ROADMAP T54-plan Phase 1).
+//
+// One dispatch surface (`blk_read`/`blk_write`/`blk_sectors`)
+// over the pluggable backends: 1=ATA PIO, 2=virtio-blk,
+// 3=AHCI (added in Phase 2). `blk_init()` probes in order
+// AHCI → virtio-blk → ATA and accepts the first backend whose
+// VELFS1 superblock validates (via vfs_probe_backend in vfs.vl);
+// selection is sticky for the boot (remounts reuse it).
+// Sector size is 512 everywhere; LBAs are u32 device sectors.
+use "../drivers/serial.vl"
+use "../drivers/ata.vl"
+use "../drivers/virtio_blk.vl"
+use "../drivers/ahci.vl"
+
+mut g_blk_backend: u64 = 0 as u64
+mut g_blk_sectors: u64 = 0 as u64
+
+view act blk_backend() -> u64 {
+    return g_blk_backend
+}
+
+view act blk_sectors() -> u64 {
+    return g_blk_sectors
+}
+
+view act blk_read(lba: u32, dst: u64, nbytes: u32) -> bool {
+    if g_blk_backend == (1 as u64) {
+        return ata_read_bytes(lba, dst, nbytes)
+    }
+    if g_blk_backend == (2 as u64) {
+        // virtio-blk is sector-at-a-time; walk the request.
+        mut done: u32 = 0 as u32
+        loop done < nbytes {
+            if virtio_blk_read((lba as u64) + (done / (512 as u32) as u64), dst + (done as u64)) == false {
+                return false
+            }
+            done += 512 as u32
+        }
+        return true
+    }
+    if g_blk_backend == (3 as u64) {
+        return ahci_read(lba, dst, nbytes)
+    }
+    return false
+}
+
+view act blk_write(lba: u32, src: u64, nbytes: u32) -> bool {
+    if g_blk_backend == (1 as u64) {
+        return ata_write_bytes(lba, src, nbytes)
+    }
+    if g_blk_backend == (2 as u64) {
+        mut done: u32 = 0 as u32
+        loop done < nbytes {
+            if virtio_blk_write((lba as u64) + (done / (512 as u32) as u64), src + (done as u64)) == false {
+                return false
+            }
+            done += 512 as u32
+        }
+        return true
+    }
+    if g_blk_backend == (3 as u64) {
+        return ahci_write(lba, src, nbytes)
+    }
+    return false
+}
+
+act blk_try_ata() -> bool {
+    if ata_identify() == false {
+        return false
+    }
+    let secs: u64 = ata_total_sectors()
+    if secs == (0 as u64) {
+        return false
+    }
+    g_blk_backend = 1 as u64
+    g_blk_sectors = secs
+    return true
+}
+
+act blk_try_virtio() -> bool {
+    if virtio_blk_init() == false {
+        return false
+    }
+    let secs: u64 = virtio_blk_sectors()
+    if secs == (0 as u64) {
+        return false
+    }
+    g_blk_backend = 2 as u64
+    g_blk_sectors = secs
+    return true
+}
+
+act blk_try_ahci() -> bool {
+    if ahci_init() == false {
+        return false
+    }
+    let secs: u64 = ahci_sectors()
+    if secs == (0 as u64) {
+        return false
+    }
+    g_blk_backend = 3 as u64
+    g_blk_sectors = secs
+    return true
+}
+
+view act blk_init() -> bool {
+    if g_blk_backend != (0 as u64) {
+        return true
+    }
+    if blk_try_ahci() and vfs_probe_backend() {
+        serial_write("[blk] backend=ahci\r\n")
+        return true
+    }
+    if blk_try_virtio() and vfs_probe_backend() {
+        serial_write("[blk] backend=virtio-blk\r\n")
+        return true
+    }
+    if blk_try_ata() and vfs_probe_backend() {
+        serial_write("[blk] backend=ata\r\n")
+        return true
+    }
+    g_blk_backend = 0 as u64
+    g_blk_sectors = 0 as u64
+    serial_write("[blk] no filesystem-bearing block device\r\n")
+    return false
+}

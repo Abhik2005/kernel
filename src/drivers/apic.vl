@@ -1,0 +1,264 @@
+// apic.vl — LAPIC timer + IOAPIC IRQ routing (ROADMAP M6).
+//
+// Replaces the 8259 PIC / PIT path from cpu.vl when the CPU reports
+// an APIC (CPUID.1:EDX bit 9): LAPIC periodic timer on vector 32,
+// PS/2 keyboard redirected from IOAPIC pin 1 to vector 33, PIC fully
+// masked. MMIO pages are mapped explicitly with vmm_map
+// (which needs the PMM, hence apic_enable() must run AFTER
+// pmm_init()). Physical bases come from the ACPI
+// MADT (T16, drivers/acpi.vl) with QEMU-standard fallbacks
+// (LAPIC 0xFEE00000, IOAPIC 0xFEC00000).
+// Callers keep the PIC path as fallback if this returns false.
+// EOI: cpu.vl isr_dispatch calls irq_eoi(), which routes here when
+// apic_active() is true.
+use "serial.vl"
+use "../mm/vmm.vl"
+use "acpi.vl"
+use "rtc.vl"
+use "ata.vl"
+
+extern act sched_apic_ptr() -> u64
+extern act sched_cpu_tick_base() -> u64
+
+mut g_apic_active: bool = false
+mut g_lapic_tps: u64 = 0 as u64
+
+act cpuid1_edx() -> u32 {
+    mut a: u32 = 0 as u32
+    mut b: u32 = 0 as u32
+    mut c: u32 = 0 as u32
+    mut d: u32 = 0 as u32
+    asm("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1 as u32))
+    return d
+}
+
+act rdmsr(msr: u32) -> u64 {
+    mut lo: u32 = 0 as u32
+    mut hi: u32 = 0 as u32
+    asm("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr))
+    return ((hi as u64) << (32 as u64)) | (lo as u64)
+}
+
+act wrmsr(msr: u32, val: u64) -> void {
+    let lo: u32 = val as u32
+    let hi: u32 = (val >> (32 as u64)) as u32
+    asm("wrmsr" : : "a"(lo), "d"(hi), "c"(msr))
+}
+
+// The one LAPIC MMIO base literal (T77 dedupe; MADT may override).
+act lapic_mmio_base() -> u64 {
+    return 0xFEE00000 as u64
+}
+
+act lapic_write(off: u64, val: u32) -> void {
+    volatile_write((lapic_mmio_base() + off) as @u32, val)
+}
+
+act lapic_read(off: u64) -> u32 {
+    return volatile_read((lapic_mmio_base() + off) as @u32)
+}
+
+view act lapic_eoi() -> void {
+    lapic_write(0xB0 as u64, 0 as u32)
+}
+
+view act apic_active() -> bool {
+    return g_apic_active
+}
+
+view act lapic_ticks_per_second() -> u64 {
+    return g_lapic_tps
+}
+
+act apic_tick_ptr(cpu: u64) -> @u64 {
+    return (sched_cpu_tick_base() + cpu * (8 as u64)) as @u64
+}
+
+// Measure EXPIRIES per RTC second at the current INIT_COUNT by
+// counting dispatch ticks with interrupts briefly enabled (T15).
+// Current-count-register sampling proved unreliable under QEMU for
+// small counts (pass-2 delta ~84 vs steady-state ~1300 expiries/s);
+// expiry counting is ground truth for the rate we actually program.
+act apic_count_expiries_1s() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    // Mask PIT IRQ0 (shares vector 32) so expiries counted are LAPIC's.
+    let pic_mask0: u8 = inb(0x21 as u16)
+    outb(0x21 as u16, pic_mask0 | (1 as u8))
+    asm("sti" ::: "memory")
+    let tp: @u64 = apic_tick_ptr(lapic_id())
+    let s0: u64 = rtc_seconds60()
+    mut s1: u64 = s0
+    loop s1 == s0 {
+        s1 = rtc_seconds60()
+    }
+    let t1: u64 = volatile_read(tp)
+    mut s2: u64 = s1
+    loop s2 == s1 {
+        s2 = rtc_seconds60()
+    }
+    let t2: u64 = volatile_read(tp)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+    outb(0x21 as u16, pic_mask0)
+    return t2 - t1
+}
+
+view act lapic_id() -> u64 {
+    // Guard (T1/gap 3.1): in PIC-fallback boots the LAPIC MMIO page
+    // is never mapped, so reading it would #PF. Fall back to CPU 0.
+    if g_apic_active == false {
+        return 0 as u64
+    }
+    return (lapic_read(0x20 as u64) >> (24 as u32)) as u64
+}
+
+act ioapic_write(reg: u32, val: u32) -> void {
+    volatile_write(0xFEC00000 as @u32, reg)
+    volatile_write((0xFEC00010 as u64) as @u32, val)
+}
+
+view act ioapic_read(reg: u32) -> u32 {
+    volatile_write(0xFEC00000 as @u32, reg)
+    return volatile_read(0xFEC00010 as @u32)
+}
+
+act ioapic_redirect_pin(pin: u32, vector: u32, dest: u32, level_low: bool, unmask: bool) -> void {
+    // Program one IOREDTBL entry on IOAPIC0: masked write, dest,
+    // then final write. ISA pins: edge/active-high (flags=0).
+    // PCI INTx: level (bit14) + active-low (bit12).
+    mut flags: u32 = 0 as u32
+    if level_low {
+        flags = (4096 as u32) | (16384 as u32)
+    }
+    let reg_lo: u32 = (16 as u32) + pin * (2 as u32)
+    ioapic_write(reg_lo, vector | flags | (65536 as u32))
+    ioapic_write(reg_lo + (1 as u32), dest << (24 as u32))
+    if unmask {
+        ioapic_write(reg_lo, vector | flags)
+    } else {
+        ioapic_write(reg_lo, vector | flags | (65536 as u32))
+    }
+}
+
+view act ioapic_unmask_pin(pin: u32) -> void {
+    let reg_lo: u32 = (16 as u32) + pin * (2 as u32)
+    let cur: u32 = ioapic_read(reg_lo)
+    ioapic_write(reg_lo, cur & ~(65536 as u32))
+}
+
+view act apic_enable() -> bool {
+    let edx: u32 = cpuid1_edx()
+    if (edx & (512 as u32)) == (0 as u32) {
+        serial_write("[apic] no APIC in CPUID, keeping PIC path\r\n")
+        return false
+    }
+    // ACPI discovery (T16): bases/topology from MADT, hardcoded
+    // fallbacks when RSDP/MADT are absent. Idempotent: kmain may
+    // already have run acpi_init(mb_info) (MB2 tag path).
+    acpi_init(0 as u64)
+    mut lapic_phys: u64 = acpi_lapic_base()
+    if lapic_phys == (0 as u64) {
+        lapic_phys = lapic_mmio_base()
+    }
+    mut ioapic0_phys: u64 = 0xFEC00000 as u64
+    if acpi_ioapic_count() > (0 as u64) {
+        ioapic0_phys = acpi_ioapic_addr(0 as u64)
+    }
+    klog_hex64("[apic] LAPIC phys=", lapic_phys)
+    klog_hex64("[apic] IOAPIC0 phys=", ioapic0_phys)
+    klog_dec("[apic] IOAPIC count=", acpi_ioapic_count())
+    klog_dec("[apic] ACPI cpus=", acpi_cpu_count())
+    let ok_lapic: bool = vmm_map(lapic_mmio_base(), lapic_phys & ~(0xFFF as u64), 0x13 as u64)
+    let ok_ioapic: bool = vmm_map(0xFEC00000 as u64, ioapic0_phys & ~(0xFFF as u64), 0x13 as u64)
+    // Map any additional IOAPICs into the following VA pages
+    // (pin routing for them lands with T17).
+    mut ix: u64 = 1 as u64
+    loop ix < acpi_ioapic_count() and ix < (4 as u64) {
+        let ok_ix: bool = vmm_map((0xFEC00000 as u64) + ix * (4096 as u64), acpi_ioapic_addr(ix) & ~(0xFFF as u64), 0x13 as u64)
+        if ok_ix == false {
+            serial_write("[apic] extra IOAPIC map failed\r\n")
+        }
+        ix += 1
+    }
+    if ok_lapic == false or ok_ioapic == false {
+        serial_write("[apic] MMIO map failed, keeping PIC path\r\n")
+        return false
+    }
+    // Enable the LAPIC (IA32_APIC_BASE bit 11). On the standard
+    // base, preserve the MSR wholesale; on a MADT-discovered base,
+    // program the physical bits (12..31) before enabling.
+    let base_msr: u64 = rdmsr(0x1B as u32)
+    if lapic_phys == lapic_mmio_base() {
+        wrmsr(0x1B as u32, base_msr | (2048 as u64))
+    } else {
+        wrmsr(0x1B as u32, (base_msr & (0xFFF as u64)) | (lapic_phys & (0xFFFFF000 as u64)) | (2048 as u64))
+    }
+    let lapic_id: u32 = lapic_read(0x20 as u64) >> (24 as u32)
+    // Spurious vector: 0xFF, enabled (bit 8).
+    lapic_write(0xF0 as u64, 0x1FF as u32)
+    lapic_eoi()
+    // Timer: divide config 3, periodic mode (bits 17-18 = 01),
+    // vector 32, unmasked (bit 16 = 0). Initial count set last;
+    // exact Hz depends on host TSC/bus clock — dispatch logs every
+    // 100 interrupts regardless of rate.
+    lapic_write(0x3E0 as u64, 3 as u32)
+    lapic_write(0x320 as u64, (32 as u32) | (131072 as u32))
+    lapic_write(0x380 as u64, 400000 as u32)
+    g_apic_active = true
+    volatile_write(sched_apic_ptr() as @u8, 1 as u8)
+    // Two-pass calibration (T15): count expiries over one RTC second,
+    // derive counts/sec = expiries * init_count, set init = rate/100
+    // (~100 Hz), then re-measure at the new count and finalize.
+    let e1: u64 = apic_count_expiries_1s()
+    mut init_count: u64 = 400000 as u64
+    if e1 > (0 as u64) {
+        init_count = (e1 * (400000 as u64)) / (100 as u64)
+        if init_count < (1000 as u64) {
+            init_count = 1000 as u64
+        }
+        lapic_write(0x380 as u64, init_count as u32)
+    }
+    let e2: u64 = apic_count_expiries_1s()
+    if e2 > (0 as u64) {
+        g_lapic_tps = e2 * init_count
+        init_count = g_lapic_tps / (100 as u64)
+        if init_count < (1000 as u64) {
+            init_count = 1000 as u64
+        }
+        lapic_write(0x380 as u64, init_count as u32)
+    }
+    klog_dec("[apic] LAPIC ticks/sec=", g_lapic_tps)
+    // IOAPIC pin 1 (keyboard IRQ1) -> vector 33, fixed delivery to
+    // this LAPIC, active-high edge. Program masked, then unmask.
+    let ver: u32 = ioapic_read(1 as u32)
+    klog_hex64("[apic] IOAPIC version=", (ver & (0xFF as u32)) as u64)
+    ioapic_write(0x12 as u32, (33 as u32) | (8192 as u32) | (65536 as u32))
+    ioapic_write(0x13 as u32, lapic_id << (24 as u32))
+    ioapic_write(0x12 as u32, (33 as u32) | (8192 as u32))
+    // IOAPIC expansion (T17/gap 3.3): serial COM1 (ISA IRQ4, edge)
+    // -> vec34 with RX interrupts enabled at the UART; ATA IRQ14
+    // (edge) -> vec35 with device interrupts unmasked; PCI INTx
+    // GSI 16..19 -> vec36..39 (level, active-low) programmed
+    // MASKED — a driver must claim/unmask its pin before any device
+    // asserts, so a permanently-asserted INTx line cannot storm
+    // the BSP (see ioapic_unmask_pin / T18).
+    ioapic_redirect_pin(4 as u32, 34 as u32, lapic_id, false, true)
+    serial_irq_enable()
+    serial_write("[apic] IOAPIC serial pin4 vec34 active\r\n")
+    ioapic_redirect_pin(14 as u32, 35 as u32, lapic_id, false, true)
+    ata_enable_irqs()
+    serial_write("[apic] IOAPIC ATA pin14 vec35 active\r\n")
+    mut ipin: u32 = 16 as u32
+    loop ipin < (20 as u32) {
+        ioapic_redirect_pin(ipin, (36 as u32) + (ipin - (16 as u32)), lapic_id, true, false)
+        ipin += 1
+    }
+    serial_write("[apic] IOAPIC PCI INTx pins16-19 vec36-39 programmed (masked)\r\n")
+    // Mask the legacy PICs entirely; IRQs now arrive via IOAPIC/LAPIC.
+    outb(0x21 as u16, 0xFF as u8)
+    outb(0xA1 as u16, 0xFF as u8)
+    g_apic_active = true
+    volatile_write(sched_apic_ptr() as @u8, 1 as u8)
+    serial_write("[apic] LAPIC timer + IOAPIC keyboard active (PIC masked)\r\n")
+    return true
+}

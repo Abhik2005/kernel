@@ -1,0 +1,112 @@
+// logring_test.vl — serial log ring test (ROADMAP T73).
+//
+// Emits 200 numbered klog_dec lines at boot (before the rate
+// limiter engages); the 128-line ring must retain exactly the
+// last 128 (seq 73..200), oldest-first copy semantics verified
+// by substring checks on the copied lines.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act line_has(dst: u64, n: u64, needle: string) -> bool {
+    mut ni: i32 = 0
+    loop needle[ni] != (0 as u8) {
+        ni += 1
+    }
+    mut i: u64 = 0 as u64
+    loop i + (ni as u64) <= n {
+        mut j: i32 = 0
+        mut good: bool = true
+        loop j < ni {
+            if volatile_read((dst + i + (j as u64)) as @u8) != needle[j] {
+                good = false
+            }
+            j += 1
+        }
+        if good {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Parse the decimal integer following "seq=" in a copied line.
+act parse_seq(dst: u64, n: u64) -> u64 {
+    mut pos: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i + (3 as u64) < n {
+        let hit: bool = volatile_read((dst + i) as @u8) == (115 as u8) and volatile_read((dst + i + (1 as u64)) as @u8) == (101 as u8) and volatile_read((dst + i + (2 as u64)) as @u8) == (113 as u8) and volatile_read((dst + i + (3 as u64)) as @u8) == (61 as u8)
+        if hit {
+            pos = i + (4 as u64)
+            i = n
+        } else {
+            i += 1
+        }
+    }
+    if pos == (0 as u64) {
+        return 0 as u64
+    }
+    mut v: u64 = 0 as u64
+    mut j: u64 = pos
+    loop j < n {
+        let c: u8 = volatile_read((dst + j) as @u8)
+        if c >= (48 as u8) and c <= (57 as u8) {
+            v = v * (10 as u64) + ((c - (48 as u8)) as u64)
+        } else {
+            j = n
+        }
+        j += 1
+    }
+    return v
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    let buf: u64 = heap_alloc(128 as u64)
+    mut ok: bool = buf != (0 as u64)
+    mut i: u64 = 1 as u64
+    loop i <= (200 as u64) {
+        klog_dec("[lr] seq=", i)
+        i += 1
+    }
+    let cnt: u64 = log_ring_count()
+    let cnt_ok: bool = cnt == (128 as u64)
+    klog_dec("[logring] count=", cnt)
+    // Retained window is the last 128 lines overall (boot lines
+    // included), so the oldest seq value is boot-dependent:
+    // assert range + exact tail instead. Slot 127 is the count
+    // line just emitted; slot 126 is seq=200.
+    let n0: u64 = log_ring_copy(0 as u64, buf, 127 as u64)
+    let v0: u64 = parse_seq(buf, n0)
+    let first_ok: bool = v0 >= (73 as u64) and v0 <= (200 as u64)
+    let nlast: u64 = log_ring_copy(126 as u64, buf, 127 as u64)
+    let vlast: u64 = parse_seq(buf, nlast)
+    let last_ok: bool = vlast == (200 as u64)
+    let nmid: u64 = log_ring_copy(64 as u64, buf, 127 as u64)
+    let vmid: u64 = parse_seq(buf, nmid)
+    let mid_ok: bool = vmid > v0 and vmid < (200 as u64)
+    let ring_ok: bool = cnt_ok and first_ok and last_ok and mid_ok
+    klog_dec("[logring] ring ok=", bool2u64(ring_ok))
+    if ring_ok == false {
+        ok = false
+    }
+    klog_dec("[logring] test ok=", bool2u64(ok))
+    serial_write("[logring] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

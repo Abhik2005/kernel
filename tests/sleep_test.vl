@@ -1,0 +1,64 @@
+// sleep_test.vl — blocking thread test (ROADMAP M12).
+//
+// Three threads on the M11 scheduler:
+//   * sleeper (thread 1): loops sched_sleep(300) -> "woke" — blocked
+//     threads are skipped by pick-next and woken by tickaa deadline,
+//   * worker (thread 2): counting laps, yields at each lap,
+//   * main (thread 0): counting laps.
+// Expected serial pattern: repeated
+//   [sleeper] sleeping 300 ticks / [sleeper] woke
+// interleaved with [worker]/[thread MAIN] laps while the sleeper is
+// blocked (proving other threads run during its sleep).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+mut g_count_main: u64 = 0 as u64
+mut g_count_worker: u64 = 0 as u64
+
+act thread_sleeper() -> void {
+    loop {
+        serial_write("[sleeper] sleeping 300 ticks\r\n")
+        sched_sleep(300 as u64)
+        serial_write("[sleeper] woke\r\n")
+    }
+}
+
+act thread_worker() -> void {
+    loop {
+        g_count_worker += 1
+        if g_count_worker % (8000000 as u64) == (0 as u64) {
+            klog_dec("[worker] laps=", g_count_worker)
+            sched_yield()
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo sleep test (M12) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    let fa: act() -> void = thread_sleeper
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_worker
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(3 as u64)
+    asm("sti")
+    serial_write("[sched] main thread running\r\n")
+
+    loop {
+        g_count_main += 1
+        if g_count_main % (50000000 as u64) == (0 as u64) {
+            klog_dec("[thread MAIN] laps=", g_count_main)
+        }
+    }
+}

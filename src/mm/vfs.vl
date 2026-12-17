@@ -1,0 +1,1345 @@
+// vfs.vl — minimal flat filesystem over ATA PIO (ROADMAP M20).
+//
+// On-disk layout ("VELFS1", written by tests/make_disk.py):
+//   sector 20  superblock: magic "VELFS1\0\0", u32 version@8,
+//              u32 dir_lba@12, u32 dir_sectors@16, u32 entry_count@20
+//   sector 21  directory (2 sectors = 16 entries x 64 bytes):
+//              name[24] NUL-padded, u32 start_lba@24, u32 size@28,
+//              u32 flags@32 (1 = allocated)
+//   file data at each entry's start_lba (sectors 0-1 patterns, the
+//   sector-2 size words and ELF payloads at LBA 8/64/128 keep their
+//   M8 meanings; HELLO.TXT data lives at LBA 32).
+// Kernel side: 8-entry round-robin sector cache (tags = lba|valid
+// bit63), fd table of 8 slots {entry_idx, pos}. Reads copy out of
+// cache slots; ata_read_bytes fills slots from disk.
+use "../drivers/serial.vl"
+use "../drivers/ata.vl"
+use "blk.vl"
+use "../drivers/apic.vl"
+use "../drivers/rtc.vl"
+
+extern act vfs_cache_base() -> u64
+extern act vfs_cache_tags_base() -> u64
+extern act vfs_cache_use_base() -> u64
+extern act vfs_sb_base() -> u64
+extern act vfs_dir_base() -> u64
+extern act vfs_fds_base() -> u64
+
+mut g_vfs_ok: bool = false
+mut g_vfs_base: u64 = 0 as u64
+mut g_vfs_rr: u64 = 0 as u64
+mut g_vfs_hits: u64 = 0 as u64
+
+act vfs_rd32(addr: u64) -> u32 {
+    return volatile_read(addr as @u32)
+}
+
+act vfs_sb_u32(off: u64) -> u32 {
+    return vfs_rd32(vfs_sb_base() + off)
+}
+
+act vfs_entry_count() -> u64 {
+    return vfs_sb_u32(20 as u64) as u64
+}
+
+act vfs_entry_off(idx: u64) -> u64 {
+    return idx * (64 as u64)
+}
+
+// --- Free-extent table (T31/gap 6.1) ------------------------------------------
+// Superblock spare area: u32 count @28, then 8 extents {start,count}
+// u32 pairs at +32. create() takes from an extent first-fit, else
+// bump next_free; delete/truncate-shrink push extents back (with
+// adjacent merging); truncate-extend consumes an adjacent extent
+// or bump space directly after the file's last sector.
+act vfs_ext_count() -> u64 {
+    return vfs_sb_u32(28 as u64) as u64
+}
+
+act vfs_ext_set_count(n: u64) -> void {
+    vfs_sb_set_u32(28 as u64, n as u32)
+}
+
+act vfs_ext_get(i: u64, off: u64) -> u64 {
+    return vfs_sb_u32((32 as u64) + i * (8 as u64) + off) as u64
+}
+
+act vfs_ext_put(i: u64, start: u64, count: u64) -> void {
+    vfs_sb_set_u32((32 as u64) + i * (8 as u64), start as u32)
+    vfs_sb_set_u32((36 as u64) + i * (8 as u64), count as u32)
+}
+
+act vfs_ext_remove(i: u64) -> void {
+    let n: u64 = vfs_ext_count()
+    mut k: u64 = i
+    loop k + (1 as u64) < n {
+        vfs_ext_put(k, vfs_ext_get(k + (1 as u64), 0 as u64), vfs_ext_get(k + (1 as u64), 4 as u64))
+        k += 1
+    }
+    vfs_ext_set_count(n - (1 as u64))
+}
+
+// Add [start, start+count) to the free list, merging with any
+// touching neighbors. Returns false when the table is full and no
+// merge was possible (sectors are leaked, delete still succeeds).
+act vfs_ext_add(start: u64, count: u64) -> bool {
+    if count == (0 as u64) {
+        return true
+    }
+    mut nstart: u64 = start
+    mut ncount: u64 = count
+    mut merged: bool = true
+    loop merged {
+        merged = false
+        mut i: u64 = 0 as u64
+        let n: u64 = vfs_ext_count()
+        loop i < n {
+            let es: u64 = vfs_ext_get(i, 0 as u64)
+            let ec: u64 = vfs_ext_get(i, 4 as u64)
+            if es + ec == nstart {
+                nstart = es
+                ncount = ec + ncount
+                vfs_ext_remove(i)
+                merged = true
+                i = n
+            } else if nstart + ncount == es {
+                ncount = ncount + ec
+                vfs_ext_remove(i)
+                merged = true
+                i = n
+            } else {
+                i += 1
+            }
+        }
+    }
+    let n2: u64 = vfs_ext_count()
+    if n2 >= (8 as u64) {
+        return false
+    }
+    vfs_ext_put(n2, nstart, ncount)
+    vfs_ext_set_count(n2 + (1 as u64))
+    return true
+}
+
+// First-fit take of `need` sectors; returns the start LBA or 0.
+act vfs_ext_take(need: u64) -> u64 {
+    mut i: u64 = 0 as u64
+    let n: u64 = vfs_ext_count()
+    loop i < n {
+        let es: u64 = vfs_ext_get(i, 0 as u64)
+        let ec: u64 = vfs_ext_get(i, 4 as u64)
+        if ec >= need {
+            if ec == need {
+                vfs_ext_remove(i)
+            } else {
+                vfs_ext_put(i, es + need, ec - need)
+            }
+            return es
+        }
+        i += 1
+    }
+    return 0 as u64
+}
+
+// Take exactly `need` sectors from the extent starting at `at`.
+act vfs_ext_take_at(at: u64, need: u64) -> bool {
+    mut i: u64 = 0 as u64
+    let n: u64 = vfs_ext_count()
+    loop i < n {
+        let es: u64 = vfs_ext_get(i, 0 as u64)
+        let ec: u64 = vfs_ext_get(i, 4 as u64)
+        if es == at and ec >= need {
+            if ec == need {
+                vfs_ext_remove(i)
+            } else {
+                vfs_ext_put(i, es + need, ec - need)
+            }
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+act vfs_entry_u32(idx: u64, off: u64) -> u32 {
+    return vfs_rd32(vfs_dir_base() + vfs_entry_off(idx) + off)
+}
+
+mut g_vfs_seq: u64 = 0 as u64
+
+act vfs_cache_touch(slot: u64) -> void {
+    g_vfs_seq += 1
+    volatile_write((vfs_cache_use_base() + slot * (8 as u64)) as @u64, g_vfs_seq)
+}
+
+// Tag format: lba | valid<<63 | dirty<<62. Evicting a dirty victim
+// writes it back first (M23). Victim choice is LRU by use stamp
+// (T69; was round-robin).
+act vfs_sector_slot(lba: u64, for_write: bool) -> u64 {
+    let tags: @u64 = vfs_cache_tags_base() as @u64
+    let valid_bit: u64 = (1 as u64) << (63 as u64)
+    let dirty_bit: u64 = (1 as u64) << (62 as u64)
+    let want_clean: u64 = lba | valid_bit
+    mut slot: u64 = 0 as u64
+    loop slot < (8 as u64) {
+        let tag: u64 = volatile_read(tags + (slot as i32))
+        if (tag & ~dirty_bit) == want_clean {
+            g_vfs_hits += 1
+            vfs_cache_touch(slot)
+            if for_write and (tag & dirty_bit) == (0 as u64) {
+                volatile_write(tags + (slot as i32), tag | dirty_bit)
+            }
+            return slot
+        }
+        slot += 1
+    }
+    // LRU victim: smallest use stamp (invalid slots have stamp 0).
+    mut victim: u64 = 0 as u64
+    mut best: u64 = volatile_read((vfs_cache_use_base() + 0) as @u64)
+    mut vs: u64 = 1 as u64
+    loop vs < (8 as u64) {
+        let u: u64 = volatile_read((vfs_cache_use_base() + vs * (8 as u64)) as @u64)
+        if u < best {
+            best = u
+            victim = vs
+        }
+        vs += 1
+    }
+    vfs_cache_touch(victim)
+    let va: u64 = vfs_cache_base() + victim * (512 as u64)
+    let old: u64 = volatile_read(tags + (victim as i32))
+    if (old & dirty_bit) != (0 as u64) {
+        let old_lba: u64 = old & ~(valid_bit | dirty_bit)
+        mut wok: bool = blk_write(old_lba as u32, va, 512 as u32)
+        mut wtries: u64 = 0 as u64
+        loop wok == false and wtries < (3 as u64) {
+            wok = blk_write(old_lba as u32, va, 512 as u32)
+            wtries += 1
+        }
+    }
+    mut ok: bool = blk_read(lba as u32, va, 512 as u32)
+    mut rtries: u64 = 0 as u64
+    loop ok == false and rtries < (3 as u64) {
+        ok = blk_read(lba as u32, va, 512 as u32)
+        rtries += 1
+    }
+    mut new_tag: u64 = want_clean
+    if for_write {
+        new_tag = new_tag | dirty_bit
+    }
+    volatile_write(tags + (victim as i32), new_tag)
+    return victim
+}
+
+act vfs_get_sector(lba: u64) -> u64 {
+    let slot: u64 = vfs_sector_slot(lba, false)
+    return vfs_cache_base() + slot * (512 as u64)
+}
+
+act vfs_sb_set_u32(off: u64, val: u32) -> void {
+    volatile_write((vfs_sb_base() + off) as @u32, val)
+}
+
+view act vfs_cache_hits() -> u64 {
+    return g_vfs_hits
+}
+
+// Directory listing (T54-shell): writes "NAME SIZE\n" lines for
+// every valid entry into dst (caller brackets with stac for
+// user buffers); returns bytes written.
+view act vfs_getdents(dst: u64, max: u64) -> u64 {
+    mut used: u64 = 0 as u64
+    mut idx: u64 = 0 as u64
+    loop idx < vfs_entry_count() {
+        if vfs_entry_u32(idx, 32 as u64) != (0 as u32) {
+            let nlen: u64 = vfs_name_len(idx)
+            let sz: u64 = vfs_entry_u32(idx, 28 as u64) as u64
+            mut szbuf: [20]u8
+            mut szn: u64 = 0 as u64
+            mut s2: u64 = sz
+            if s2 == (0 as u64) {
+                szbuf[0] = 48 as u8
+                szn = 1 as u64
+            } else {
+                loop s2 > (0 as u64) {
+                    szbuf[szn as i32] = (48 as u8) + ((s2 % (10 as u64)) as u8)
+                    szn += 1
+                    s2 = s2 / (10 as u64)
+                }
+            }
+            let need: u64 = nlen + (1 as u64) + szn + (1 as u64)
+            if used + need <= max {
+                let nb: u64 = vfs_dir_base() + vfs_entry_off(idx)
+                mut i: u64 = 0 as u64
+                loop i < nlen {
+                    volatile_write((dst + used + i) as @u8, volatile_read((nb + i) as @u8))
+                    i += 1
+                }
+                volatile_write((dst + used + nlen) as @u8, 32 as u8)
+                mut dj: u64 = 0 as u64
+                loop dj < szn {
+                    volatile_write((dst + used + nlen + (1 as u64) + dj) as @u8, szbuf[(szn - (1 as u64) - dj) as i32])
+                    dj += 1
+                }
+                volatile_write((dst + used + need - (1 as u64)) as @u8, 10 as u8)
+                used += need
+            }
+        }
+        idx += 1
+    }
+    return used
+}
+
+// Test/diagnostic probe (T69): access a sector through the
+// cache (loading on miss) and return its cache VA.
+view act vfs_cache_access(lba: u64) -> u64 {
+    return vfs_get_sector(lba)
+}
+
+// Partition detection (T35/gap 6.5): probe GPT (LBA1 "EFI PART")
+// then MBR (signature + sane first partition within the device);
+// sets g_vfs_base to the partition start LBA (0 = whole disk
+// legacy layout). Sanity bounds reject the legacy pattern disk
+// (its 0xAA55 word at 510 mimics an MBR signature but the entry
+// decodes to an out-of-device LBA).
+act vfs_detect_partition() -> void {
+    g_vfs_base = 0 as u64
+    let scratch: u64 = vfs_sb_base()
+    let total: u64 = blk_sectors()
+    klog_dec("[vfs] disk sectors=", total)
+    if total == (0 as u64) {
+        return
+    }
+    // GPT: protective MBR lives at LBA0; header at LBA1.
+    if blk_read(1 as u32, scratch, 512 as u32) {
+        mut sig_ok: bool = true
+        let gsig: string = "EFI PART"
+        mut gi: i32 = 0
+        loop gi < 8 {
+            if volatile_read((scratch + (gi as u64)) as @u8) != gsig[gi] {
+                sig_ok = false
+            }
+            gi += 1
+        }
+        if sig_ok {
+            let entries_lba: u64 = volatile_read((scratch + (72 as u64)) as @u64)
+            let num_entries: u64 = volatile_read((scratch + (80 as u64)) as @u32) as u64
+            let entry_size: u64 = volatile_read((scratch + (84 as u64)) as @u32) as u64
+            if num_entries > (0 as u64) and num_entries <= (1024 as u64) and entry_size >= (56 as u64) and entry_size <= (512 as u64) and entries_lba < total {
+                if blk_read(entries_lba as u32, scratch, 512 as u32) {
+                    mut nonzero: bool = false
+                    mut bi: u64 = 0 as u64
+                    loop bi < (16 as u64) {
+                        if volatile_read((scratch + bi) as @u8) != (0 as u8) {
+                            nonzero = true
+                        }
+                        bi += 1
+                    }
+                    if nonzero {
+                        let first_lba: u64 = volatile_read((scratch + (32 as u64)) as @u64)
+                        let last_lba: u64 = volatile_read((scratch + (40 as u64)) as @u64)
+                        if first_lba > (0 as u64) and first_lba <= last_lba and last_lba < total {
+                            g_vfs_base = first_lba
+                            serial_write("[vfs] GPT partition at lba=")
+                            klog_dec("", g_vfs_base)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // MBR: signature + sane first partition.
+    if blk_read(0 as u32, scratch, 512 as u32) {
+        if volatile_read((scratch + (510 as u64)) as @u8) == (0x55 as u8) and volatile_read((scratch + (511 as u64)) as @u8) == (0xAA as u8) {
+            let ptype: u64 = volatile_read((scratch + (450 as u64)) as @u8) as u64
+            let plba: u64 = volatile_read((scratch + (454 as u64)) as @u32) as u64
+            let pcount: u64 = volatile_read((scratch + (458 as u64)) as @u32) as u64
+            if (ptype == (0x83 as u64) or ptype == (0x07 as u64) or ptype == (0x0B as u64) or ptype == (0x0C as u64) or ptype == (0x01 as u64) or ptype == (0x06 as u64) or ptype == (0x0E as u64)) and plba > (0 as u64) and plba < (2147483648 as u64) and pcount > (0 as u64) and pcount < (2147483648 as u64) and plba + pcount <= total {
+                g_vfs_base = plba
+                serial_write("[vfs] MBR partition at lba=")
+                klog_dec("", g_vfs_base)
+                return
+            }
+        }
+    }
+    serial_write("[vfs] whole-disk layout (no partition)\r\n")
+}
+
+// Validate the currently selected blk backend (T54-plan):
+// partition detect + superblock magic/checksum. On failure the
+// saved partition base is restored so the next candidate (or a
+// remount) starts clean.
+view act vfs_probe_backend() -> bool {
+    let saved: u64 = g_vfs_base
+    vfs_detect_partition()
+    let sb: u64 = vfs_sb_base()
+    let ok: bool = blk_read(((20 as u64) + g_vfs_base) as u32, sb, 512 as u32)
+    if ok == false {
+        g_vfs_base = saved
+        return false
+    }
+    if volatile_read(sb as @u8) != (86 as u8) or volatile_read((sb + (1 as u64)) as @u8) != (69 as u8) or volatile_read((sb + (2 as u64)) as @u8) != (76 as u8) or volatile_read((sb + (3 as u64)) as @u8) != (70 as u8) or volatile_read((sb + (4 as u64)) as @u8) != (83 as u8) or volatile_read((sb + (5 as u64)) as @u8) != (49 as u8) {
+        g_vfs_base = saved
+        return false
+    }
+    if vfs_hash_bytes(sb, 504 as u64) != vfs_rd32(sb + (504 as u64)) {
+        g_vfs_base = saved
+        return false
+    }
+    return true
+}
+
+view act vfs_init() -> bool {
+    if blk_init() == false {
+        serial_write("[vfs] no block backend with a valid superblock\r\n")
+        return false
+    }
+    vfs_detect_partition()
+    let sb: u64 = vfs_sb_base()
+    if blk_read(((20 as u64) + g_vfs_base) as u32, sb, 512 as u32) == false {
+        serial_write("[vfs] superblock read failed\r\n")
+        return false
+    }
+    if volatile_read(sb as @u8) != (86 as u8) or volatile_read((sb + (1 as u64)) as @u8) != (69 as u8) or volatile_read((sb + (2 as u64)) as @u8) != (76 as u8) or volatile_read((sb + (3 as u64)) as @u8) != (70 as u8) or volatile_read((sb + (4 as u64)) as @u8) != (83 as u8) or volatile_read((sb + (5 as u64)) as @u8) != (49 as u8) {
+        serial_write("[vfs] bad superblock magic\r\n")
+        return false
+    }
+    if vfs_hash_bytes(sb, 504 as u64) != vfs_rd32(sb + (504 as u64)) {
+        serial_write("[vfs] bad superblock checksum\r\n")
+        return false
+    }
+    let dir_lba: u32 = vfs_sb_u32(12 as u64)
+    let dir_bytes: u32 = vfs_sb_u32(16 as u64) * (512 as u32)
+    if blk_read(((dir_lba as u64) + g_vfs_base) as u32, vfs_dir_base(), dir_bytes) == false {
+        serial_write("[vfs] directory read failed\r\n")
+        return false
+    }
+    let tags: @u64 = vfs_cache_tags_base() as @u64
+    mut s: u64 = 0 as u64
+    loop s < (8 as u64) {
+        volatile_write(tags + (s as i32), 0 as u64)
+        s += 1
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    mut f: u64 = 0 as u64
+    loop f < (8 as u64) {
+        volatile_write(fds + ((f * (2 as u64)) as i32), (0 as u64) - (1 as u64))
+        volatile_write(fds + ((f * (2 as u64) + (1 as u64)) as i32), 0 as u64)
+        f += 1
+    }
+    g_vfs_hits = 0 as u64
+    g_vfs_rr = 0 as u64
+    g_vfs_ok = true
+    klog_dec("[vfs] mounted, files=", vfs_entry_count())
+    return true
+}
+
+view act vfs_list() -> void {
+    if g_vfs_ok == false {
+        return
+    }
+    let dir: u64 = vfs_dir_base()
+    mut idx: u64 = 0 as u64
+    loop idx < vfs_entry_count() {
+        let base: u64 = dir + vfs_entry_off(idx)
+        serial_write("[vfs] ")
+        mut i: u64 = 0 as u64
+        loop i < (24 as u64) {
+            let ch: u8 = volatile_read((base + i) as @u8)
+            if ch == (0 as u8) {
+                i = 24 as u64
+            } else {
+                serial_putc(ch)
+                i += 1
+            }
+        }
+        klog_dec(" size=", vfs_entry_u32(idx, 28 as u64) as u64)
+        idx += 1
+    }
+}
+
+act vfs_name_eq_buf(idx: u64, buf: @u8, len: u64) -> bool {
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    mut i: u64 = 0 as u64
+    loop i < len {
+        if volatile_read((base + i) as @u8) != volatile_read((buf + i) as @u8) {
+            return false
+        }
+        i += 1
+    }
+    return volatile_read((base + len) as @u8) == (0 as u8)
+}
+
+view act vfs_open_buf(buf: @u8, len: u64) -> i64 {
+    if g_vfs_ok == false {
+        return -1 as i64
+    }
+    if len > (23 as u64) {
+        return -1 as i64
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    mut fd: u64 = 0 as u64
+    loop fd < (8 as u64) {
+        if volatile_read(fds + ((fd * (2 as u64)) as i32)) == ((0 as u64) - (1 as u64)) {
+            mut idx: u64 = 0 as u64
+            loop idx < vfs_entry_count() {
+                if vfs_name_eq_buf(idx, buf, len) and vfs_find_entry(buf, len) == (idx as i64) {
+                    if (vfs_entry_u32(idx, 32 as u64) & (2 as u32)) != (0 as u32) {
+                        return -1 as i64
+                    }
+                    if (vfs_eff_mode(idx) & (256 as u32)) == (0 as u32) {
+                        return -1 as i64
+                    }
+                    if vfs_entry_data_csum(idx) != vfs_entry_u32(idx, 48 as u64) {
+                        serial_write("[vfs] data checksum mismatch\r\n")
+                        return -1 as i64
+                    }
+                    volatile_write(fds + ((fd * (2 as u64)) as i32), idx)
+                    volatile_write(fds + ((fd * (2 as u64) + (1 as u64)) as i32), 0 as u64)
+                    return fd as i64
+                }
+                idx += 1
+            }
+            return -1 as i64
+        }
+        fd += 1
+    }
+    return -1 as i64
+}
+
+view act vfs_open(name: string) -> i64 {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_open_buf(@buf[0], len as u64)
+}
+
+view act vfs_read(fd: i64, dst: u64, nbytes: u32) -> u32 {
+    if fd < (0 as i64) or fd >= (8 as i64) {
+        return 0 as u32
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    let entry_idx: u64 = volatile_read(fds + ((fd as u64) * (2 as u64)) as i32)
+    if entry_idx == ((0 as u64) - (1 as u64)) {
+        return 0 as u32
+    }
+    let start_lba: u64 = vfs_entry_u32(entry_idx, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(entry_idx, 28 as u64) as u64
+    mut pos: u64 = volatile_read(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32))
+    mut done: u32 = 0 as u32
+    loop (done as u64) < (nbytes as u64) and pos < size {
+        let sector: u64 = g_vfs_base + start_lba + pos / (512 as u64)
+        let cache_va: u64 = vfs_get_sector(sector)
+        let in_sector: u64 = pos % (512 as u64)
+        mut chunk: u64 = 512 as u64 - in_sector
+        let remain_file: u64 = size - pos
+        let remain_req: u64 = (nbytes as u64) - (done as u64)
+        if chunk > remain_file {
+            chunk = remain_file
+        }
+        if chunk > remain_req {
+            chunk = remain_req
+        }
+        mut j: u64 = 0 as u64
+        loop j < chunk {
+            let byte: u8 = volatile_read((cache_va + in_sector + j) as @u8)
+            volatile_write((dst + (done as u64) + j) as @u8, byte)
+            j += 1
+        }
+        pos += chunk
+        done += chunk as u32
+    }
+    volatile_write(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32), pos)
+    return done
+}
+
+view act vfs_close(fd: i64) -> void {
+    if fd < (0 as i64) or fd >= (8 as i64) {
+        return
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    volatile_write(fds + (((fd as u64) * (2 as u64)) as i32), (0 as u64) - (1 as u64))
+}
+
+// --- Checksums (T33/gap 6.3): FNV-1a 32 over sb[0,504), entry[0,52),
+// file data. Entry layout: data_csum@48, meta_csum@52.
+
+act vfs_fnv_byte(h: u32, b: u8) -> u32 {
+    return (h ^ (b as u32)) * (16777619 as u32)
+}
+
+act vfs_hash_bytes(addr: u64, n: u64) -> u32 {
+    mut h: u32 = 2166136261 as u32
+    mut i: u64 = 0 as u64
+    loop i < n {
+        h = vfs_fnv_byte(h, volatile_read((addr + i) as @u8))
+        i += 1
+    }
+    return h
+}
+
+act vfs_entry_meta_ok(idx: u64) -> bool {
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    return vfs_hash_bytes(base, 52 as u64) == vfs_rd32(base + (52 as u64))
+}
+
+act vfs_entry_data_csum(idx: u64) -> u32 {
+    let start: u64 = vfs_entry_u32(idx, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(idx, 28 as u64) as u64
+    mut h: u32 = 2166136261 as u32
+    mut pos: u64 = 0 as u64
+    loop pos < size {
+        let sector: u64 = g_vfs_base + start + pos / (512 as u64)
+        let va: u64 = vfs_get_sector(sector)
+        let in_sec: u64 = pos % (512 as u64)
+        mut chunk: u64 = (512 as u64) - in_sec
+        if chunk > size - pos {
+            chunk = size - pos
+        }
+        mut j: u64 = 0 as u64
+        loop j < chunk {
+            h = vfs_fnv_byte(h, volatile_read((va + in_sec + j) as @u8))
+            j += 1
+        }
+        pos += chunk
+    }
+    return h
+}
+
+act vfs_entry_seal(idx: u64) -> void {
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    volatile_write((base + (48 as u64)) as @u32, vfs_entry_data_csum(idx))
+    volatile_write((base + (52 as u64)) as @u32, vfs_hash_bytes(base, 52 as u64))
+}
+
+act vfs_sb_seal() -> void {
+    volatile_write((vfs_sb_base() + (504 as u64)) as @u32, vfs_hash_bytes(vfs_sb_base(), 504 as u64))
+}
+
+// --- Creation / writing / sync (M23) -----------------------------------------
+// Bump allocation only: create() reserves ceil(size/512) contiguous
+// sectors from sb.next_free; writes are bounded by the reserved
+// size. No freeing/fragmentation handling (spike-grade).
+
+act vfs_alloc_fd(entry_idx: u64) -> i64 {
+    let fds: @u64 = vfs_fds_base() as @u64
+    mut fd: u64 = 0 as u64
+    loop fd < (8 as u64) {
+        if volatile_read(fds + ((fd * (2 as u64)) as i32)) == ((0 as u64) - (1 as u64)) {
+            volatile_write(fds + ((fd * (2 as u64)) as i32), entry_idx)
+            volatile_write(fds + ((fd * (2 as u64) + (1 as u64)) as i32), 0 as u64)
+            return fd as i64
+        }
+        fd += 1
+    }
+    return -1 as i64
+}
+
+view act vfs_create_buf(buf: @u8, len: u64, size: u32) -> i64 {
+    if g_vfs_ok == false or len > (23 as u64) or size == (0 as u32) {
+        return -1 as i64
+    }
+    mut idx: u64 = 0 as u64
+    loop idx < vfs_entry_count() {
+        if vfs_name_eq_buf(idx, buf, len) {
+            return -1 as i64
+        }
+        idx += 1
+    }
+    if vfs_parent_missing(buf, len) {
+        return -1 as i64
+    }
+    mut free_e: i64 = -1 as i64
+    mut scan: u64 = 0 as u64
+    loop scan < (32 as u64) {
+        if vfs_entry_u32(scan, 32 as u64) == (0 as u32) {
+            free_e = scan as i64
+            scan = 32 as u64
+        } else {
+            scan += 1
+        }
+    }
+    if free_e < (0 as i64) {
+        return -1 as i64
+    }
+    let eidx: u64 = free_e as u64
+    let sectors: u64 = ((size as u64) + (511 as u64)) / (512 as u64)
+    mut start: u64 = vfs_ext_take(sectors)
+    if start == (0 as u64) {
+        start = vfs_sb_u32(24 as u64) as u64
+        // Disk-full guard (T75): never bump past the device end.
+        if start + sectors > blk_sectors() {
+            return -1 as i64
+        }
+        vfs_sb_set_u32(24 as u64, (start + sectors) as u32)
+    }
+    let base: u64 = vfs_dir_base() + vfs_entry_off(eidx)
+    mut i: u64 = 0 as u64
+    loop i < (24 as u64) {
+        volatile_write((base + i) as @u8, 0 as u8)
+        i += 1
+    }
+    mut j: u64 = 0 as u64
+    loop j < len {
+        volatile_write((base + j) as @u8, volatile_read((buf + j) as @u8))
+        j += 1
+    }
+    volatile_write((base + (24 as u64)) as @u32, start as u32)
+    volatile_write((base + (28 as u64)) as @u32, size)
+    volatile_write((base + (32 as u64)) as @u32, 1 as u32)
+    volatile_write((base + (36 as u64)) as @u32, 420 as u32)
+    volatile_write((base + (40 as u64)) as @u32, vfs_now() as u32)
+    vfs_entry_seal(eidx)
+    if eidx >= vfs_entry_count() {
+        vfs_sb_set_u32(20 as u64, (eidx + (1 as u64)) as u32)
+    }
+    return vfs_alloc_fd(eidx)
+}
+
+view act vfs_create(name: string, size: u32) -> i64 {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_create_buf(@buf[0], len as u64, size)
+}
+
+view act vfs_write(fd: i64, src: u64, nbytes: u32) -> u32 {
+    if fd < (0 as i64) or fd >= (8 as i64) {
+        return 0 as u32
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    let entry_idx: u64 = volatile_read(fds + (((fd as u64) * (2 as u64)) as i32))
+    if entry_idx == ((0 as u64) - (1 as u64)) {
+        return 0 as u32
+    }
+    if (vfs_eff_mode(entry_idx) & (128 as u32)) == (0 as u32) {
+        return 0 as u32
+    }
+    let start_lba: u64 = vfs_entry_u32(entry_idx, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(entry_idx, 28 as u64) as u64
+    mut pos: u64 = volatile_read(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32))
+    mut done: u32 = 0 as u32
+    loop (done as u64) < (nbytes as u64) and pos < size {
+        let sector: u64 = g_vfs_base + start_lba + pos / (512 as u64)
+        let slot: u64 = vfs_sector_slot(sector, true)
+        let cache_va: u64 = vfs_cache_base() + slot * (512 as u64)
+        let in_sector: u64 = pos % (512 as u64)
+        mut chunk: u64 = 512 as u64 - in_sector
+        let remain_file: u64 = size - pos
+        let remain_req: u64 = (nbytes as u64) - (done as u64)
+        if chunk > remain_file {
+            chunk = remain_file
+        }
+        if chunk > remain_req {
+            chunk = remain_req
+        }
+        mut j: u64 = 0 as u64
+        loop j < chunk {
+            let byte: u8 = volatile_read((src + (done as u64) + j) as @u8)
+            volatile_write((cache_va + in_sector + j) as @u8, byte)
+            j += 1
+        }
+        pos += chunk
+        done += chunk as u32
+    }
+    if done > (0 as u32) {
+        volatile_write((vfs_dir_base() + vfs_entry_off(entry_idx) + (40 as u64)) as @u32, vfs_now() as u32)
+        vfs_entry_seal(entry_idx)
+    }
+    volatile_write(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32), pos)
+    return done
+}
+
+// --- Delete / rename / truncate (T31/gap 6.1) --------------------------------
+
+act vfs_find_entry(buf: @u8, len: u64) -> i64 {
+    mut idx: u64 = 0 as u64
+    loop idx < vfs_entry_count() {
+        if vfs_entry_u32(idx, 32 as u64) != (0 as u32) and vfs_name_eq_buf(idx, buf, len) and vfs_entry_meta_ok(idx) {
+            return idx as i64
+        }
+        idx += 1
+    }
+    return -1 as i64
+}
+
+view act vfs_delete_buf(buf: @u8, len: u64) -> bool {
+    if g_vfs_ok == false or len > (23 as u64) {
+        return false
+    }
+    let found: i64 = vfs_find_entry(buf, len)
+    if found < (0 as i64) {
+        return false
+    }
+    let idx: u64 = found as u64
+    if (vfs_entry_u32(idx, 32 as u64) & (2 as u32)) != (0 as u32) {
+        // Directory: refuse while any entry lives under "name/".
+        mut ci: u64 = 0 as u64
+        loop ci < vfs_entry_count() {
+            if vfs_entry_u32(ci, 32 as u64) != (0 as u32) and ci != idx and vfs_name_has_prefix(ci, buf, len) {
+                return false
+            }
+            ci += 1
+        }
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    mut fd: u64 = 0 as u64
+    loop fd < (8 as u64) {
+        if volatile_read(fds + ((fd * (2 as u64)) as i32)) == idx {
+            volatile_write(fds + ((fd * (2 as u64)) as i32), (0 as u64) - (1 as u64))
+        }
+        fd += 1
+    }
+    let start: u64 = vfs_entry_u32(idx, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(idx, 28 as u64) as u64
+    let secs: u64 = (size + (511 as u64)) / (512 as u64)
+    if secs > (0 as u64) {
+        vfs_ext_add(start, secs)
+    }
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    mut i: u64 = 0 as u64
+    loop i < (64 as u64) {
+        volatile_write((base + i) as @u8, 0 as u8)
+        i += 1
+    }
+    return true
+}
+
+view act vfs_delete(name: string) -> bool {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_delete_buf(@buf[0], len as u64)
+}
+
+view act vfs_rename_buf(oldbuf: @u8, oldlen: u64, newbuf: @u8, newlen: u64) -> bool {
+    if g_vfs_ok == false or oldlen > (23 as u64) or newlen == (0 as u64) or newlen > (23 as u64) {
+        return false
+    }
+    let found: i64 = vfs_find_entry(oldbuf, oldlen)
+    if found < (0 as i64) {
+        return false
+    }
+    let idx: u64 = found as u64
+    let clash: i64 = vfs_find_entry(newbuf, newlen)
+    if clash >= (0 as i64) and (clash as u64) != idx {
+        return false
+    }
+    if (vfs_entry_u32(idx, 32 as u64) & (2 as u32)) != (0 as u32) {
+        // Directory rename: validate children fit under the new
+        // prefix, then rewrite their "old/" prefixes first.
+        mut ci: u64 = 0 as u64
+        loop ci < vfs_entry_count() {
+            if vfs_entry_u32(ci, 32 as u64) != (0 as u32) and ci != idx and vfs_name_has_prefix(ci, oldbuf, oldlen) {
+                if newlen + (vfs_name_len(ci) - oldlen) > (23 as u64) {
+                    return false
+                }
+            }
+            ci += 1
+        }
+        mut ci2: u64 = 0 as u64
+        loop ci2 < vfs_entry_count() {
+            if vfs_entry_u32(ci2, 32 as u64) != (0 as u32) and ci2 != idx and vfs_name_has_prefix(ci2, oldbuf, oldlen) {
+                let cbase: u64 = vfs_dir_base() + vfs_entry_off(ci2)
+                let clen: u64 = vfs_name_len(ci2)
+                mut suf: [24]u8
+                mut si: u64 = 0 as u64
+                loop si < clen - oldlen - (1 as u64) {
+                    suf[si] = volatile_read((cbase + oldlen + (1 as u64) + si) as @u8)
+                    si += 1
+                }
+                mut zi: u64 = 0 as u64
+                loop zi < (24 as u64) {
+                    volatile_write((cbase + zi) as @u8, 0 as u8)
+                    zi += 1
+                }
+                mut wi: u64 = 0 as u64
+                loop wi < newlen {
+                    volatile_write((cbase + wi) as @u8, volatile_read((newbuf + wi) as @u8))
+                    wi += 1
+                }
+                volatile_write((cbase + newlen) as @u8, 47 as u8)
+                mut si2: u64 = 0 as u64
+                loop si2 < clen - oldlen - (1 as u64) {
+                    volatile_write((cbase + newlen + (1 as u64) + si2) as @u8, suf[si2])
+                    si2 += 1
+                }
+                vfs_entry_seal(ci2)
+            }
+            ci2 += 1
+        }
+    }
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    mut i: u64 = 0 as u64
+    loop i < (24 as u64) {
+        volatile_write((base + i) as @u8, 0 as u8)
+        i += 1
+    }
+    mut j: u64 = 0 as u64
+    loop j < newlen {
+        volatile_write((base + j) as @u8, volatile_read((newbuf + j) as @u8))
+        j += 1
+    }
+    vfs_entry_seal(idx)
+    return true
+}
+
+view act vfs_rename(oldname: string, newname: string) -> bool {
+    mut obuf: [24]u8
+    mut nbuf: [24]u8
+    mut olen: i32 = 0
+    mut nlen: i32 = 0
+    mut i: i32 = 0
+    loop i < 24 {
+        let c: u8 = oldname[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            obuf[i] = c
+            i += 1
+            olen += 1
+        }
+    }
+    i = 0
+    loop i < 24 {
+        let c2: u8 = newname[i]
+        if c2 == (0 as u8) {
+            i = 24
+        } else {
+            nbuf[i] = c2
+            i += 1
+            nlen += 1
+        }
+    }
+    return vfs_rename_buf(@obuf[0], olen as u64, @nbuf[0], nlen as u64)
+}
+
+// Resize a file: shrink releases tail sectors to the free-extent
+// list; grow consumes an adjacent extent or contiguous bump space
+// and zero-fills the new range. Returns false when no contiguous
+// space is available for a grow.
+view act vfs_truncate(fd: i64, new_size: u64) -> bool {
+    if fd < (0 as i64) or fd >= (8 as i64) or g_vfs_ok == false {
+        return false
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    let entry_idx: u64 = volatile_read(fds + (((fd as u64) * (2 as u64)) as i32))
+    if entry_idx == ((0 as u64) - (1 as u64)) {
+        return false
+    }
+    let start: u64 = vfs_entry_u32(entry_idx, 24 as u64) as u64
+    let old_size: u64 = vfs_entry_u32(entry_idx, 28 as u64) as u64
+    let old_secs: u64 = (old_size + (511 as u64)) / (512 as u64)
+    let new_secs: u64 = (new_size + (511 as u64)) / (512 as u64)
+    if new_size == old_size {
+        return true
+    }
+    if new_size < old_size {
+        if new_secs < old_secs {
+            vfs_ext_add(start + new_secs, old_secs - new_secs)
+        }
+        volatile_write((vfs_dir_base() + vfs_entry_off(entry_idx) + (28 as u64)) as @u32, new_size as u32)
+        volatile_write((vfs_dir_base() + vfs_entry_off(entry_idx) + (40 as u64)) as @u32, vfs_now() as u32)
+        vfs_entry_seal(entry_idx)
+        let pos: u64 = volatile_read(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32))
+        if pos > new_size {
+            volatile_write(fds + (((fd as u64) * (2 as u64) + (1 as u64)) as i32), new_size)
+        }
+        return true
+    }
+    let need: u64 = new_secs - old_secs
+    let file_end: u64 = start + old_secs
+    mut got: bool = vfs_ext_take_at(file_end, need)
+    if got == false {
+        let bump: u64 = vfs_sb_u32(24 as u64) as u64
+        if bump == file_end {
+            vfs_sb_set_u32(24 as u64, (bump + need) as u32)
+            got = true
+        }
+    }
+    if got == false {
+        return false
+    }
+    mut zp: u64 = old_size
+    loop zp < new_size {
+        let sector: u64 = g_vfs_base + start + zp / (512 as u64)
+        let slot: u64 = vfs_sector_slot(sector, true)
+        let cache_va: u64 = vfs_cache_base() + slot * (512 as u64)
+        let in_sector: u64 = zp % (512 as u64)
+        mut zchunk: u64 = (512 as u64) - in_sector
+        if zchunk > new_size - zp {
+            zchunk = new_size - zp
+        }
+        mut zj: u64 = 0 as u64
+        loop zj < zchunk {
+            volatile_write((cache_va + in_sector + zj) as @u8, 0 as u8)
+            zj += 1
+        }
+        zp += zchunk
+    }
+    volatile_write((vfs_dir_base() + vfs_entry_off(entry_idx) + (28 as u64)) as @u32, new_size as u32)
+    volatile_write((vfs_dir_base() + vfs_entry_off(entry_idx) + (40 as u64)) as @u32, vfs_now() as u32)
+    vfs_entry_seal(entry_idx)
+    return true
+}
+
+// --- Directories / permissions / timestamps (T32/gap 6.2) --------------------
+// Entry layout extension (spare bytes): mode u32@36, mtime u32@40
+// (RTC seconds). flags bit1 (2) = directory. Paths are one level:
+// a file's stored name may be "DIR/FILE" (24-byte field); open/
+// create of a slashed path requires the DIR entry to exist.
+// Mode 0 in an entry means legacy unset -> effective 0o666.
+
+// Wall clock via the shared RTC driver (T46 consolidation).
+view act vfs_now() -> u64 {
+    return rtc_epoch()
+}
+
+act vfs_eff_mode(idx: u64) -> u32 {
+    let m: u32 = vfs_entry_u32(idx, 36 as u64)
+    if m == (0 as u32) {
+        return 438 as u32
+    }
+    return m
+}
+
+act vfs_name_len(idx: u64) -> u64 {
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    mut i: u64 = 0 as u64
+    loop i < (24 as u64) and volatile_read((base + i) as @u8) != (0 as u8) {
+        i += 1
+    }
+    return i
+}
+
+act vfs_name_has_prefix(idx: u64, buf: @u8, len: u64) -> bool {
+    let base: u64 = vfs_dir_base() + vfs_entry_off(idx)
+    mut i: u64 = 0 as u64
+    mut good: bool = true
+    loop i < len {
+        if volatile_read((base + i) as @u8) != volatile_read((buf + i) as @u8) {
+            good = false
+        }
+        i += 1
+    }
+    if good and volatile_read((base + len) as @u8) != (47 as u8) {
+        good = false
+    }
+    return good
+}
+
+// True when name contains '/' and its parent directory entry is absent.
+act vfs_parent_missing(buf: @u8, len: u64) -> bool {
+    mut slash: u64 = (0 as u64) - (1 as u64)
+    mut i: u64 = 0 as u64
+    loop i < len {
+        if volatile_read((buf + i) as @u8) == (47 as u8) {
+            slash = i
+            i = len
+        }
+        i += 1
+    }
+    if slash == ((0 as u64) - (1 as u64)) or slash == (0 as u64) {
+        return false
+    }
+    mut idx: u64 = 0 as u64
+    loop idx < vfs_entry_count() {
+        if (vfs_entry_u32(idx, 32 as u64) & (2 as u32)) != (0 as u32) and vfs_name_eq_buf(idx, buf, slash) {
+            return false
+        }
+        idx += 1
+    }
+    return true
+}
+
+view act vfs_mkdir_buf(buf: @u8, len: u64) -> bool {
+    if g_vfs_ok == false or len == (0 as u64) or len > (23 as u64) {
+        return false
+    }
+    if vfs_find_entry(buf, len) >= (0 as i64) {
+        return false
+    }
+    if vfs_parent_missing(buf, len) {
+        return false
+    }
+    mut free_e: i64 = -1 as i64
+    mut scan: u64 = 0 as u64
+    loop scan < (32 as u64) {
+        if vfs_entry_u32(scan, 32 as u64) == (0 as u32) {
+            free_e = scan as i64
+            scan = 32 as u64
+        } else {
+            scan += 1
+        }
+    }
+    if free_e < (0 as i64) {
+        return false
+    }
+    let eidx: u64 = free_e as u64
+    let base: u64 = vfs_dir_base() + vfs_entry_off(eidx)
+    mut i: u64 = 0 as u64
+    loop i < (64 as u64) {
+        volatile_write((base + i) as @u8, 0 as u8)
+        i += 1
+    }
+    mut j: u64 = 0 as u64
+    loop j < len {
+        volatile_write((base + j) as @u8, volatile_read((buf + j) as @u8))
+        j += 1
+    }
+    volatile_write((base + (32 as u64)) as @u32, 3 as u32)
+    volatile_write((base + (36 as u64)) as @u32, 493 as u32)
+    volatile_write((base + (40 as u64)) as @u32, vfs_now() as u32)
+    vfs_entry_seal(eidx)
+    if eidx >= vfs_entry_count() {
+        vfs_sb_set_u32(20 as u64, (eidx + (1 as u64)) as u32)
+    }
+    return true
+}
+
+view act vfs_mkdir(name: string) -> bool {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_mkdir_buf(@buf[0], len as u64)
+}
+
+view act vfs_chmod_buf(buf: @u8, len: u64, mode: u32) -> bool {
+    let found: i64 = vfs_find_entry(buf, len)
+    if found < (0 as i64) {
+        return false
+    }
+    volatile_write((vfs_dir_base() + vfs_entry_off(found as u64) + (36 as u64)) as @u32, mode)
+    vfs_entry_seal(found as u64)
+    return true
+}
+
+view act vfs_chmod(name: string, mode: u32) -> bool {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_chmod_buf(@buf[0], len as u64, mode)
+}
+
+view act vfs_entry_mode_buf(buf: @u8, len: u64) -> i64 {
+    let found: i64 = vfs_find_entry(buf, len)
+    if found < (0 as i64) {
+        return -1 as i64
+    }
+    return vfs_eff_mode(found as u64) as i64
+}
+
+view act vfs_entry_mode(name: string) -> i64 {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_entry_mode_buf(@buf[0], len as u64)
+}
+
+view act vfs_entry_mtime_buf(buf: @u8, len: u64) -> u64 {
+    let found: i64 = vfs_find_entry(buf, len)
+    if found < (0 as i64) {
+        return 0 as u64
+    }
+    return vfs_entry_u32(found as u64, 40 as u64) as u64
+}
+
+view act vfs_entry_mtime(name: string) -> u64 {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_entry_mtime_buf(@buf[0], len as u64)
+}
+
+view act vfs_entry_size_buf(buf: @u8, len: u64) -> i64 {
+    let found: i64 = vfs_find_entry(buf, len)
+    if found < (0 as i64) {
+        return -1 as i64
+    }
+    return vfs_entry_u32(found as u64, 28 as u64) as i64
+}
+
+view act vfs_entry_size(name: string) -> i64 {
+    mut buf: [24]u8
+    mut i: i32 = 0
+    mut len: i32 = 0
+    loop i < 24 {
+        let c: u8 = name[i]
+        if c == (0 as u8) {
+            i = 24
+        } else {
+            buf[i] = c
+            i += 1
+            len += 1
+        }
+    }
+    return vfs_entry_size_buf(@buf[0], len as u64)
+}
+
+// Flush dirty cache sectors whose absolute LBA is in [lo, hi).
+act vfs_flush_dirty(lo: u64, hi: u64) -> void {
+    let tags: @u64 = vfs_cache_tags_base() as @u64
+    let valid_bit: u64 = (1 as u64) << (63 as u64)
+    let dirty_bit: u64 = (1 as u64) << (62 as u64)
+    mut slot: u64 = 0 as u64
+    loop slot < (8 as u64) {
+        let tag: u64 = volatile_read(tags + (slot as i32))
+        if (tag & dirty_bit) != (0 as u64) {
+            let lba: u64 = tag & ~(valid_bit | dirty_bit)
+            if lba >= lo and lba < hi {
+                let va: u64 = vfs_cache_base() + slot * (512 as u64)
+                mut ok: bool = blk_write(lba as u32, va, 512 as u32)
+                mut ftries: u64 = 0 as u64
+                loop ok == false and ftries < (3 as u64) {
+                    ok = blk_write(lba as u32, va, 512 as u32)
+                    ftries += 1
+                }
+                volatile_write(tags + (slot as i32), tag & ~dirty_bit)
+            }
+        }
+        slot += 1
+    }
+}
+
+// Crash-ordered sync (T33/gap 6.3): flush data first, reseal all
+// entries, write the directory, and write the superblock LAST as
+// the commit record (its checksum covers the new pointers/counts;
+// a crash before it leaves the old sb pointing at consistent
+// older directory state).
+view act vfs_sync() -> void {
+    vfs_flush_dirty(0 as u64, (0 as u64) - (1 as u64))
+    mut si: u64 = 0 as u64
+    loop si < vfs_entry_count() {
+        if vfs_entry_u32(si, 32 as u64) != (0 as u32) {
+            vfs_entry_seal(si)
+        }
+        si += 1
+    }
+    mut ok2: bool = blk_write(((vfs_sb_u32(12 as u64) as u64) + g_vfs_base) as u32, vfs_dir_base(), vfs_sb_u32(16 as u64) * (512 as u32))
+    mut stries: u64 = 0 as u64
+    loop ok2 == false and stries < (3 as u64) {
+        ok2 = blk_write(((vfs_sb_u32(12 as u64) as u64) + g_vfs_base) as u32, vfs_dir_base(), vfs_sb_u32(16 as u64) * (512 as u32))
+        stries += 1
+    }
+    vfs_sb_seal()
+    mut ok1: bool = blk_write(((20 as u64) + g_vfs_base) as u32, vfs_sb_base(), 512 as u32)
+    mut stries1: u64 = 0 as u64
+    loop ok1 == false and stries1 < (3 as u64) {
+        ok1 = blk_write(((20 as u64) + g_vfs_base) as u32, vfs_sb_base(), 512 as u32)
+        stries1 += 1
+    }
+    serial_write("[vfs] synced\r\n")
+}
+
+// Per-file flush (T33/gap 6.4): this file's dirty sectors, its
+// resealed directory entry, then directory + superblock (ordered
+// as in vfs_sync). Returns false for a bad/closed fd.
+view act vfs_fsync(fd: i64) -> bool {
+    if fd < (0 as i64) or fd >= (8 as i64) or g_vfs_ok == false {
+        return false
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    let entry_idx: u64 = volatile_read(fds + (((fd as u64) * (2 as u64)) as i32))
+    if entry_idx == ((0 as u64) - (1 as u64)) {
+        return false
+    }
+    let start: u64 = vfs_entry_u32(entry_idx, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(entry_idx, 28 as u64) as u64
+    let secs: u64 = (size + (511 as u64)) / (512 as u64)
+    vfs_flush_dirty(g_vfs_base + start, g_vfs_base + start + secs)
+    vfs_entry_seal(entry_idx)
+    mut okd: bool = blk_write(((vfs_sb_u32(12 as u64) as u64) + g_vfs_base) as u32, vfs_dir_base(), vfs_sb_u32(16 as u64) * (512 as u32))
+    mut ftries2: u64 = 0 as u64
+    loop okd == false and ftries2 < (3 as u64) {
+        okd = blk_write(((vfs_sb_u32(12 as u64) as u64) + g_vfs_base) as u32, vfs_dir_base(), vfs_sb_u32(16 as u64) * (512 as u32))
+        ftries2 += 1
+    }
+    vfs_sb_seal()
+    mut oks: bool = blk_write(((20 as u64) + g_vfs_base) as u32, vfs_sb_base(), 512 as u32)
+    mut stries2: u64 = 0 as u64
+    loop oks == false and stries2 < (3 as u64) {
+        oks = blk_write(((20 as u64) + g_vfs_base) as u32, vfs_sb_base(), 512 as u32)
+        stries2 += 1
+    }
+    return true
+}
+
+view act vfs_invalidate_cache() -> void {
+    let tags: @u64 = vfs_cache_tags_base() as @u64
+    mut s: u64 = 0 as u64
+    loop s < (8 as u64) {
+        volatile_write(tags + (s as i32), 0 as u64)
+        s += 1
+    }
+}

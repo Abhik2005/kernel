@@ -1,0 +1,83 @@
+// env_test.vl — envp/auxv + loader-hardening test (ROADMAP T38).
+//
+// Loads USER_H.ELF (tests/user_env.vl via user_env_stub.S) by VFS
+// name with elf_load_by_name_env: argv = ["USER_H.ELF",
+// "hello-env-0123456789-0123456789-long"] (longer than the old
+// fixed 32-byte slot), envp = ["T38=ok"]. The user program walks
+// its initial stack (argc/argv/envp/auxv, rsp alignment, AT_RANDOM
+// bytes) and exits 70. Kernel loader hardening (phdr bounds,
+// overlap, p_align, memsz cap, W^X, user window) is exercised
+// implicitly: every other loader case must still pass it.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo env/auxv loader test (T38) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    let cr3: u64 = sched_new_address_space(1 as u64)
+    if cr3 == (0 as u64) {
+        ok = false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let okld: bool = elf_load_by_name_env("USER_H.ELF", "USER_H.ELF", "hello-env-0123456789-0123456789-long", "T38=ok")
+    mut loaded: bool = false
+    if okld {
+        sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    if loaded == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    klog_dec("[env] load ok=", bool2u64(loaded))
+    serial_write("[env] program launched\r\n")
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    let code: u64 = sched_exit_code(1 as u64)
+    serial_write("[env] user exited code=")
+    klog_dec("", code)
+    if code != (70 as u64) {
+        ok = false
+    }
+    klog_dec("[env] test ok=", bool2u64(ok))
+    serial_write("[env] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

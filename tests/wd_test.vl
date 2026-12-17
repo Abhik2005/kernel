@@ -1,0 +1,37 @@
+// wd_test.vl — soft-lockup watchdog test (ROADMAP T52).
+//
+// Creates a worker blocked on semaphore 0, then blocks main on
+// the same semaphore: a genuine deadlock (no runnable thread,
+// no sleeper, nobody can post). The timer-driven watchdog must
+// notice ~5 s without activity and dump thread states.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/mutex.vl"
+use "../src/drivers/apic.vl"
+
+act worker(arg: u64) -> void {
+    sched_sem_wait(0 as u64)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo watchdog test (T52) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    sched_sem_init(0 as u64, 0 as u64)
+    sched_init(2 as u64)
+    asm("sti")
+    let f: act(u64) -> void = worker
+    let id: i64 = sched_create(f as u64, 0 as u64, 0 as u64)
+    klog_dec("[wd] worker id=", id as u64)
+    serial_write("[wd] deadlocking on semaphore 0\r\n")
+    sched_sem_wait(0 as u64)
+    serial_write("[wd] UNREACHABLE: deadlock resolved\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

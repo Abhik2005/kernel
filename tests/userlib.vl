@@ -1,0 +1,238 @@
+// userlib.vl — shared userland syscall wrappers (ROADMAP T41,
+// gaps 7.7/14.1). Include with: use "userlib.vl"
+//
+// Canonical signatures for the kernel dispatcher subset defined
+// in src/arch/x86_64/syscall.vl (T37/T39/T40):
+//   1 write, 2 exit, 3 open, 4 read, 5 close, 6 yield, 7 sleep,
+//   8 time, 9 getpid, 10 write_fd, 11 errno, 16 sigreturn,
+//   17 sigprocmask, 18 kill, 19 waitpid, 20 sigaction,
+//   21 brk, 22 mmap, 23 munmap.
+// Error convention: failures return (u64)-1 (open: -1 as i64);
+// read the per-thread errno via sys_errno() (syscall 11).
+// VFS fds are opaque handles returned by sys_open (kernel adds
+// the +3 stdio offset internally); stdio fds are 0/1/2.
+
+view act sys_write(msg: string, len: u64) -> u64 {
+    mut rax: u64 = 1 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(msg), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_write_ptr(ptr: @u8, len: u64) -> u64 {
+    mut rax: u64 = 1 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(ptr), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_write_fd(fd: u64, msg: string, len: u64) -> u64 {
+    mut rax: u64 = 10 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(fd), "S"(msg), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_open(msg: string, len: u64) -> i64 {
+    mut rax: u64 = 3 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(msg), "d"(len) : "rcx", "r11", "memory")
+    return rax as i64
+}
+
+view act sys_read(fd: i64, buf: @u8, len: u64) -> u64 {
+    mut rax: u64 = 4 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(fd as u64), "S"(buf), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_close(fd: i64) -> u64 {
+    mut rax: u64 = 5 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(fd as u64) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_exit(code: u64) -> void {
+    mut rax: u64 = 2 as u64
+    asm("syscall" : : "a"(rax), "D"(code) : "rcx", "r11", "memory")
+    loop {
+        asm("hlt")
+    }
+}
+
+view act user_puts(msg: string) -> void {
+    mut i: i32 = 0
+    loop msg[i] != (0 as u8) {
+        i += 1
+    }
+    sys_write(msg, i as u64)
+}
+
+view act sys_gen(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    mut rax: u64 = num
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(a1), "S"(a2), "d"(a3) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_yield() -> u64 {
+    return sys_gen(6 as u64, 0 as u64, 0 as u64, 0 as u64)
+}
+
+view act sys_sleep(ticks: u64) -> u64 {
+    return sys_gen(7 as u64, ticks, 0 as u64, 0 as u64)
+}
+
+view act sys_time() -> u64 {
+    return sys_gen(8 as u64, 0 as u64, 0 as u64, 0 as u64)
+}
+
+view act sys_getpid() -> u64 {
+    return sys_gen(9 as u64, 0 as u64, 0 as u64, 0 as u64)
+}
+
+view act sys_errno() -> u64 {
+    return sys_gen(11 as u64, 0 as u64, 0 as u64, 0 as u64)
+}
+
+view act sys_brk(addr: u64) -> u64 {
+    return sys_gen(21 as u64, addr, 0 as u64, 0 as u64)
+}
+
+view act sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
+    mut rax: u64 = 22 as u64
+    asm("mov %5, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(addr), "S"(len), "d"(prot), "r"(flags) : "rcx", "r11", "r9", "memory")
+    return rax
+}
+
+view act sys_munmap(addr: u64, len: u64) -> u64 {
+    mut rax: u64 = 23 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(addr), "S"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_kill(pid: u64, sig: u64) -> u64 {
+    mut rax: u64 = 18 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(pid), "S"(sig) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_waitpid(pid: u64, statusp: @u64, opts: u64) -> u64 {
+    mut rax: u64 = 19 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(pid), "S"(statusp), "d"(opts) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_sigaction(signo: u64, actp: @u64, oactp: @u64) -> u64 {
+    mut rax: u64 = 20 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "D"(signo), "S"(actp), "d"(oactp) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act streq_at(ptr: u64, expect: string) -> bool {
+    mut i: i32 = 0
+    loop i < 96 {
+        let c: u8 = volatile_read((ptr + (i as u64)) as @u8)
+        let e: u8 = expect[i]
+        if c != e {
+            return false
+        }
+        if c == (0 as u8) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+view act check(cond: bool, code: u64) -> void {
+    if cond == false {
+        sys_exit(code)
+    }
+}
+
+// --- Sockets (T48; fds 100+slot, flags ride in r10) ---------------------------
+
+view act sys_pipe2(fds: @u32) -> u64 {
+    mut rax: u64 = 36 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(fds) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_dup2(oldfd: u64, newfd: u64) -> u64 {
+    return sys_gen(37 as u64, oldfd, newfd, 0 as u64)
+}
+
+view act sys_fork() -> u64 {
+    return sys_gen(35 as u64, 0 as u64, 0 as u64, 0 as u64)
+}
+
+view act sys_creat(ptr: @u8, len: u64) -> i64 {
+    mut rax: u64 = 33 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(ptr), "d"(len) : "rcx", "r11", "memory")
+    return rax as i64
+}
+
+view act sys_ftruncate(fd: i64, len: u64) -> u64 {
+    return sys_gen(34 as u64, fd as u64, len, 0 as u64)
+}
+
+view act sys_getdents(buf: @u8, len: u64) -> u64 {
+    mut rax: u64 = 32 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(buf), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_spawn(msg: string, len: u64) -> u64 {
+    mut rax: u64 = 31 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(msg), "d"(len) : "rcx", "r11", "memory")
+    return rax
+}
+
+view act sys_socket(domain: u64, typ: u64, proto: u64) -> u64 {
+    return sys_gen(24 as u64, domain, typ, proto)
+}
+
+view act sys_bind(fd: u64, sa: @u8, len: u64) -> u64 {
+    return sys_gen(25 as u64, fd, sa as u64, len)
+}
+
+view act sys_connect(fd: u64, sa: @u8, len: u64) -> u64 {
+    return sys_gen(26 as u64, fd, sa as u64, len)
+}
+
+view act sys_sendto(fd: u64, buf: @u8, len: u64, flags: u64, dest: @u8, dlen: u64) -> u64 {
+    mut rax: u64 = 27 as u64
+    asm("mov %5, %%r10\n\tmov %6, %%r8\n\tmov %7, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(fd), "S"(buf), "d"(len), "r"(flags), "r"(dest), "r"(dlen) : "rcx", "r11", "r10", "r8", "r9", "memory")
+    return rax
+}
+
+view act sys_recvfrom(fd: u64, buf: @u8, len: u64, flags: u64, src: @u8, slen: @u64) -> u64 {
+    mut rax: u64 = 28 as u64
+    asm("mov %5, %%r10\n\tmov %6, %%r8\n\tmov %7, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(fd), "S"(buf), "d"(len), "r"(flags), "r"(src), "r"(slen) : "rcx", "r11", "r10", "r8", "r9", "memory")
+    return rax
+}
+
+view act sys_send(fd: u64, buf: @u8, len: u64, flags: u64) -> u64 {
+    mut rax: u64 = 29 as u64
+    asm("mov %5, %%r10\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(fd), "S"(buf), "d"(len), "r"(flags) : "rcx", "r11", "r10", "memory")
+    return rax
+}
+
+view act sys_recv(fd: u64, buf: @u8, len: u64, flags: u64) -> u64 {
+    mut rax: u64 = 30 as u64
+    asm("mov %5, %%r10\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(fd), "S"(buf), "d"(len), "r"(flags) : "rcx", "r11", "r10", "memory")
+    return rax
+}
+
+// Fill a 16-byte sockaddr_in: family AF_INET, port + IPv4 in
+// network byte order (ip given in host order 0xAABBCCDD form).
+view act sa_init(sa: @u8, ip: u64, port: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (16 as u64) {
+        volatile_write((sa + i) as @u8, 0 as u8)
+        i += 1
+    }
+    volatile_write(sa as @u16, 2 as u16)
+    volatile_write((sa + (2 as u64)) as @u8, ((port >> (8 as u64)) & (255 as u64)) as u8)
+    volatile_write((sa + (3 as u64)) as @u8, (port & (255 as u64)) as u8)
+    volatile_write((sa + (4 as u64)) as @u8, ((ip >> (24 as u64)) & (255 as u64)) as u8)
+    volatile_write((sa + (5 as u64)) as @u8, ((ip >> (16 as u64)) & (255 as u64)) as u8)
+    volatile_write((sa + (6 as u64)) as @u8, ((ip >> (8 as u64)) & (255 as u64)) as u8)
+    volatile_write((sa + (7 as u64)) as @u8, (ip & (255 as u64)) as u8)
+}

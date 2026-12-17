@@ -1,0 +1,215 @@
+// sync_test.vl — blocking queues test (ROADMAP T22, gap 4.4).
+//
+// Single CPU, threads via sched_create (T20):
+//   sem: consumer blocks in state 4 on sched_sem_wait; main posts
+//        tokens (direct transfer + count) and trywait is checked.
+//   cond: bounded buffer (size 1) producer thread + main consumer
+//        over Mesa condvars 0 (not_full) / 1 (not_empty) with the
+//        M15 mutex; consumed digits must be exactly 12345.
+//   broadcast: two waiters on condvar 2; a single signal must wake
+//        exactly the FIFO head (A, not B), broadcast wakes the rest.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/mutex.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+mut g_lock: u64 = 0 as u64
+mut g_sem_log: u64 = 0 as u64
+mut g_buf: u64 = 0 as u64
+mut g_full: bool = false
+mut g_cons_log: u64 = 0 as u64
+mut g_woke_a: u64 = 0 as u64
+mut g_woke_b: u64 = 0 as u64
+
+act sem_consumer(a: u64) -> void {
+    mut i: u64 = 1 as u64
+    loop i <= (3 as u64) {
+        sched_sem_wait(0 as u64)
+        g_sem_log = g_sem_log * (10 as u64) + i
+        i += 1
+    }
+}
+
+act producer(a: u64) -> void {
+    mut i: u64 = 1 as u64
+    loop i <= (5 as u64) {
+        mutex_lock(@g_lock)
+        loop g_full {
+            sched_cond_wait(0 as u64, @g_lock)
+        }
+        g_buf = i
+        g_full = true
+        sched_cond_signal(1 as u64)
+        mutex_unlock(@g_lock)
+        i += 1
+    }
+}
+
+act waiter(a: u64) -> void {
+    mutex_lock(@g_lock)
+    sched_cond_wait(2 as u64, @g_lock)
+    if a == (1 as u64) {
+        g_woke_a += 1
+    } else {
+        g_woke_b += 1
+    }
+    mutex_unlock(@g_lock)
+}
+
+act wait_state(idx: u64, want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (4000 as u64) and done == false {
+        if sched_thread_state(idx) == want {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo blocking queues test (T22) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    asm("sti")
+    sched_sem_init(0 as u64, 0 as u64)
+    sched_sem_init(1 as u64, 0 as u64)
+    sched_cond_init(0 as u64)
+    sched_cond_init(1 as u64)
+    sched_cond_init(2 as u64)
+    // trywait semantics on sem 1 (no threads involved).
+    if sched_sem_trywait(1 as u64) {
+        ok = false
+    }
+    sched_sem_post(1 as u64)
+    if sched_sem_trywait(1 as u64) == false {
+        ok = false
+    }
+    if sched_sem_trywait(1 as u64) {
+        ok = false
+    }
+    if sched_sem_value(1 as u64) != (0 as u64) {
+        ok = false
+    }
+    // Semaphore phase: consumer blocks, main posts three tokens.
+    let fc: act(u64) -> void = sem_consumer
+    let idc: i64 = sched_create(fc as u64, 0 as u64, 0 as u64)
+    if idc != (1 as i64) {
+        ok = false
+    }
+    if idc >= (1 as i64) {
+        if wait_state(idc as u64, 4 as u64) == false {
+            ok = false
+        }
+        sched_sem_post(0 as u64)
+        if wait_state(idc as u64, 4 as u64) == false {
+            ok = false
+        }
+        sched_sem_post(0 as u64)
+        sched_sem_post(0 as u64)
+        if wait_state(idc as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+        if sched_thread_state(idc as u64) != (0 as u64) {
+            ok = false
+        }
+    }
+    if g_sem_log != (123 as u64) {
+        ok = false
+    }
+    if sched_sem_value(0 as u64) != (0 as u64) {
+        ok = false
+    }
+    klog_dec("[sync] sem ok=", bool2u64(ok))
+    // Condvar phase: bounded buffer, producer thread + main consumer.
+    let fp: act(u64) -> void = producer
+    let idp: i64 = sched_create(fp as u64, 0 as u64, 0 as u64)
+    if idp != (1 as i64) {
+        ok = false
+    }
+    mut expect: u64 = 1 as u64
+    loop expect <= (5 as u64) {
+        mutex_lock(@g_lock)
+        loop g_full == false {
+            sched_cond_wait(1 as u64, @g_lock)
+        }
+        g_cons_log = g_cons_log * (10 as u64) + g_buf
+        g_full = false
+        sched_cond_signal(0 as u64)
+        mutex_unlock(@g_lock)
+        expect += 1
+    }
+    if idp >= (1 as i64) {
+        if wait_state(idp as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+    }
+    if g_cons_log != (12345 as u64) {
+        ok = false
+    }
+    klog_dec("[sync] cond ok=", bool2u64(ok))
+    // Broadcast phase: FIFO single-signal, then broadcast wakes rest.
+    let fw: act(u64) -> void = waiter
+    let ida: i64 = sched_create(fw as u64, 1 as u64, 0 as u64)
+    let idb: i64 = sched_create(fw as u64, 2 as u64, 0 as u64)
+    if ida != (1 as i64) or idb != (2 as i64) {
+        ok = false
+    }
+    if ida >= (1 as i64) and wait_state(ida as u64, 4 as u64) == false {
+        ok = false
+    }
+    if idb >= (1 as i64) and wait_state(idb as u64, 4 as u64) == false {
+        ok = false
+    }
+    mutex_lock(@g_lock)
+    sched_cond_signal(2 as u64)
+    mutex_unlock(@g_lock)
+    sched_sleep(30 as u64)
+    if g_woke_a != (1 as u64) or g_woke_b != (0 as u64) {
+        ok = false
+    }
+    if ida >= (1 as i64) and sched_thread_state(ida as u64) != (3 as u64) {
+        // A may still be exiting; give it a little more time.
+        if wait_state(ida as u64, 3 as u64) == false {
+            ok = false
+        }
+    }
+    if idb >= (1 as i64) and sched_thread_state(idb as u64) != (4 as u64) {
+        ok = false
+    }
+    mutex_lock(@g_lock)
+    sched_cond_broadcast(2 as u64)
+    mutex_unlock(@g_lock)
+    if idb >= (1 as i64) and wait_state(idb as u64, 3 as u64) == false {
+        ok = false
+    }
+    sched_reap_done()
+    if g_woke_a != (1 as u64) or g_woke_b != (1 as u64) {
+        ok = false
+    }
+    klog_dec("[sync] bcast ok=", bool2u64(ok))
+    klog_dec("[sync] test ok=", bool2u64(ok))
+    serial_write("[sync] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

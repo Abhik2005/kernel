@@ -1,0 +1,72 @@
+// user_env.vl — envp/auxv initial-stack user program (ROADMAP T38).
+//
+// Entry arrives via user_env_stub.S (_start captures rsp). The
+// program walks [argc, argv..., NULL, envp..., NULL, auxv...] and
+// verifies: argc==2, argv0/argv1 strings (argv1 is a long string
+// that overflowed the old fixed top-32 slot), envp[0]=="T38=ok"
+// with NULL terminator, auxv AT_PAGESZ==4096, AT_ENTRY inside the
+// user image, AT_PHENT==56, AT_RANDOM pointing at nonzero bytes,
+// and rsp 16-byte aligned. Exits 70 (71..78 per failing check).
+use "userlib.vl"
+extern act stack_ptr_val() -> u64
+
+
+
+
+
+
+act velo_start() -> void {
+    let sp: u64 = stack_ptr_val()
+    check((sp & (15 as u64)) == (0 as u64), 71 as u64)
+    let argc: u64 = volatile_read(sp as @u64)
+    check(argc == (2 as u64), 72 as u64)
+    let argv0: u64 = volatile_read((sp + (8 as u64)) as @u64)
+    let argv1: u64 = volatile_read((sp + (16 as u64)) as @u64)
+    let argv_end: u64 = volatile_read((sp + (24 as u64)) as @u64)
+    check(argv_end == (0 as u64), 73 as u64)
+    check(streq_at(argv0, "USER_H.ELF"), 74 as u64)
+    check(streq_at(argv1, "hello-env-0123456789-0123456789-long"), 74 as u64)
+    let env0: u64 = volatile_read((sp + (32 as u64)) as @u64)
+    let env_end: u64 = volatile_read((sp + (40 as u64)) as @u64)
+    check(streq_at(env0, "T38=ok"), 75 as u64)
+    check(env_end == (0 as u64), 75 as u64)
+    mut aux: u64 = sp + (48 as u64)
+    mut pagesz: u64 = 0 as u64
+    mut entry: u64 = 0 as u64
+    mut phent: u64 = 0 as u64
+    mut random_ptr: u64 = 0 as u64
+    mut guard: u64 = 0 as u64
+    mut tag: u64 = volatile_read(aux as @u64)
+    loop tag != (0 as u64) and guard < (32 as u64) {
+        let val: u64 = volatile_read((aux + (8 as u64)) as @u64)
+        if tag == (6 as u64) {
+            pagesz = val
+        }
+        if tag == (9 as u64) {
+            entry = val
+        }
+        if tag == (4 as u64) {
+            phent = val
+        }
+        if tag == (25 as u64) {
+            random_ptr = val
+        }
+        aux += 16 as u64
+        tag = volatile_read(aux as @u64)
+        guard += 1
+    }
+    check(pagesz == (4096 as u64), 76 as u64)
+    check(entry >= (0x20000000 as u64) and entry < (0x20100000 as u64), 77 as u64)
+    check(phent == (56 as u64), 77 as u64)
+    mut any_byte: bool = false
+    mut ri: u64 = 0 as u64
+    loop ri < (16 as u64) {
+        if volatile_read((random_ptr + ri) as @u8) != (0 as u8) {
+            any_byte = true
+        }
+        ri += 1
+    }
+    check(random_ptr != (0 as u64) and any_byte, 78 as u64)
+    user_puts("user_env ok\n")
+    sys_exit(70 as u64)
+}

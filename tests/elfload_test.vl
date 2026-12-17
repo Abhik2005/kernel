@@ -1,0 +1,61 @@
+// elfload_test.vl — ELF loader test (ROADMAP M8).
+//
+// Separate ELF (own kmain): installs CPU tables + PMM + APIC, loads
+// the user ELF at LBA 8 of the attached disk (size from sector 2)
+// via elfload.vl, programs the syscall MSRs, and enters user mode
+// at the ELF entry point with the loader-allocated stack. The user
+// program is written in Velo (tests/user_velo.vl, ROADMAP M9; the
+// hand-ASM variant tests/user_prog.S is retained as reference):
+// it writes "hello from Velo!" via syscall 1, exits code 11. Run:
+//   qemu-system-x86_64 -kernel build/elfload_test.elf \
+//     -drive file=build/disk.img,format=raw,if=ide,index=0 \
+//     -serial stdio -display none -no-reboot -m 128
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act enter_user_mode(rip: u64, rsp: u64) -> void
+extern act sched_stack1() -> u64
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ELF loader test (M8) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    asm("sti")
+
+    if elf_load_from_disk(384 as u32) == false {
+        serial_write("[elf] FAIL: load failed (disk attached? build/disk.img embedded?)\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+    sched_init(2 as u64)
+    klog_hex64("[elf] entering user mode entry=", elf_entry())
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    serial_write("[elf] user exited code=")
+    klog_dec("", sched_exit_code(1 as u64))
+    serial_write("[elf] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

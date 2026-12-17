@@ -1,0 +1,95 @@
+// ring3_test.vl — ring-3 + syscall spike (ROADMAP M7).
+//
+// Separate ELF (own kmain): installs CPU tables + PMM + APIC, maps a
+// fresh code page and stack page USER|RW at 0x20000000, copies the
+// position-independent user program from ring3.S (.usertext) into
+// the code page, programs STAR/LSTAR/FMASK/EFER, then iretq-drops to
+// ring 3. The user program issues syscall 1 (write: "user says hi!")
+// — handled by syscall_dispatch below reading user memory from
+// ring 0 — then syscall 2 (exit 7), which logs and halts the kernel.
+// Expected serial tail:
+//   [ring3] entering user mode at 0x20000000...
+//   user says hi!
+//   [ring3] user exited code=7
+//   [ring3] halted
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act enter_user_mode(rip: u64, rsp: u64) -> void
+extern act sched_stack1() -> u64
+extern act user_entry() -> void
+extern act user_end() -> void
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ring3 test (M7) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    asm("sti")
+
+    // Map user code + stack pages (USER|RW = 0x7) at 0x20000000
+    let code_pa: u64 = pmm_alloc_page()
+    let stack_pa: u64 = pmm_alloc_page()
+    if code_pa == (0 as u64) or stack_pa == (0 as u64) {
+        serial_write("[ring3] FAIL: pmm_alloc_page returned 0\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let ok1: bool = vmm_map(0x20000000 as u64, code_pa, 7 as u64)
+    let ok2: bool = vmm_map(0x20001000 as u64, stack_pa, 7 as u64)
+    klog_dec("[ring3] user maps ok=", bool2u64(ok1 and ok2))
+
+    // Copy the position-independent user program to its user VA
+    let ue: act() -> void = user_entry
+    let src: u64 = ue as u64
+    let ue2: act() -> void = user_end
+    let src_end: u64 = ue2 as u64
+    let nbytes: u64 = src_end - src
+    klog_hex64("[ring3] user prog bytes=", nbytes)
+    mut i: u64 = 0 as u64
+    asm("stac" ::: "memory")
+    loop i < nbytes {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((0x20000000 as u64 + i) as @u8, byte)
+        i += 1
+    }
+    asm("clac" ::: "memory")
+
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    sched_setup_thread_ex(1 as u64, 0x20000000 as u64, sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, 0x20002000 as u64)
+    sched_init(2 as u64)
+    serial_write("[ring3] entering user mode at 0x20000000...\r\n")
+    mut polls: u64 = 0 as u64
+    loop polls < (6000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        polls += 1
+    }
+    serial_write("[ring3] user exited code=")
+    klog_dec("", sched_exit_code(1 as u64))
+    serial_write("[ring3] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

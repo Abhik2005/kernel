@@ -1,0 +1,65 @@
+// vblk_probe3.vl — locate device_status offset empirically (T47).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/apic.vl"
+
+act c32(base: u64, off: u64) -> u32 {
+    return volatile_read((base + off) as @u32)
+}
+
+act dump(base: u64, tag: string) -> void {
+    serial_write(tag)
+    serial_write("\r\n")
+    mut o: u64 = 0 as u64
+    loop o < (84 as u64) {
+        serial_write("[p3] +")
+        klog_dec("", o)
+        klog_hex64("", c32(base, o) as u64)
+        o += 4 as u64
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo virtio probe3 (T47) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    pci_enum()
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            if (id32 & (65535 as u32)) == (0x1AF4 as u32) {
+                let base: u64 = pci_device_bar(idx, 4 as u64)
+                volatile_write(base as @u32, 0 as u32)
+                dump(base, "[p3] after select=0")
+                // Try each candidate status offset: write 0, watch select@0.
+                mut cand: u64 = 60 as u64
+                loop cand <= (88 as u64) {
+                    volatile_write((base + cand) as @u8, 0 as u8)
+                    serial_write("[p3] wrote0 at=")
+                    klog_dec("", cand)
+                    serial_write("[p3] qsel now=")
+                    klog_dec("", c32(base, 0 as u64) as u64)
+                    cand += 4 as u64
+                }
+                found = true
+            }
+        }
+        idx += 1
+    }
+    serial_write("[p3] done\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

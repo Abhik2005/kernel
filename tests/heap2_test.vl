@@ -1,0 +1,155 @@
+// heap2_test.vl — heap growth test (ROADMAP T29, gap 5.6).
+//
+// Large-object buddy path (>2048 B via the 512-page buddy arena —
+// PMM free count must not move while buddy serves allocs), buddy
+// split/coalesce (two 60 KiB blocks free and coalesce so a 400 KiB
+// alloc succeeds), arena bound (3 MiB alloc rejected 0), slab free
+// poisoning (0xA5 payload), and a final deliberate large double
+// free that must halt with "[heap] halted: double free".
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo heap growth test (T29) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    heap_init()
+    asm("sti")
+    let baseline: u64 = pmm_free_count()
+    // Phase 1: large alloc/free through the buddy arena.
+    let p: u64 = heap_alloc(5000 as u64)
+    if p == (0 as u64) or (p & (4095 as u64)) != (0 as u64) {
+        ok = false
+    }
+    if p != (0 as u64) {
+        volatile_write(p as @u64, 0x11112222 as u64)
+        volatile_write((p + (4096 as u64)) as @u64, 0x33334444 as u64)
+        volatile_write((p + (4992 as u64)) as @u64, 0x55556666 as u64)
+        if volatile_read(p as @u64) != (0x11112222 as u64) {
+            ok = false
+        }
+        if volatile_read((p + (4096 as u64)) as @u64) != (0x33334444 as u64) {
+            ok = false
+        }
+        if volatile_read((p + (4992 as u64)) as @u64) != (0x55556666 as u64) {
+            ok = false
+        }
+        if pmm_free_count() != baseline {
+            ok = false
+        }
+        heap_free(p)
+        let p2: u64 = heap_alloc(5000 as u64)
+        if p2 != p {
+            ok = false
+        }
+        if p2 != (0 as u64) {
+            heap_free(p2)
+        }
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[heap2] large ok=", bool2u64(ok))
+    // Phase 2: buddy split/coalesce — freed neighbors merge so a
+    // 400 KiB allocation fits where two 60 KiB blocks were.
+    let ba: u64 = heap_alloc(60000 as u64)
+    let bb: u64 = heap_alloc(60000 as u64)
+    if ba == (0 as u64) or bb == (0 as u64) or ba == bb {
+        ok = false
+    }
+    if ba != (0 as u64) {
+        heap_free(ba)
+    }
+    if bb != (0 as u64) {
+        heap_free(bb)
+    }
+    let bc: u64 = heap_alloc(400000 as u64)
+    if bc == (0 as u64) {
+        ok = false
+    }
+    if bc != (0 as u64) {
+        volatile_write(bc as @u64, 0x7777 as u64)
+        volatile_write((bc + (399992 as u64)) as @u64, 0x8888 as u64)
+        if volatile_read(bc as @u64) != (0x7777 as u64) {
+            ok = false
+        }
+        if volatile_read((bc + (399992 as u64)) as @u64) != (0x8888 as u64) {
+            ok = false
+        }
+        heap_free(bc)
+    }
+    if heap_alloc(3000000 as u64) != (0 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[heap2] buddy ok=", bool2u64(ok))
+    // Phase 3: slab free poisons the chunk payload.
+    let s: u64 = heap_alloc(32 as u64)
+    if s == (0 as u64) {
+        ok = false
+    }
+    if s != (0 as u64) {
+        volatile_write((s + (8 as u64)) as @u64, 0x11111111 as u64)
+        volatile_write((s + (24 as u64)) as @u64, 0x22222222 as u64)
+        heap_free(s)
+        if volatile_read((s + (8 as u64)) as @u64) != (0xA5A5A5A5A5A5A5A5 as u64) {
+            ok = false
+        }
+        if volatile_read((s + (24 as u64)) as @u64) != (0xA5A5A5A5A5A5A5A5 as u64) {
+            ok = false
+        }
+    }
+    // Small classes still intact.
+    let c1: u64 = heap_alloc(128 as u64)
+    let c2: u64 = heap_alloc(512 as u64)
+    let c3: u64 = heap_alloc(2048 as u64)
+    if c1 == (0 as u64) or c2 == (0 as u64) or c3 == (0 as u64) {
+        ok = false
+    }
+    if c1 != (0 as u64) {
+        volatile_write(c1 as @u64, 0xC1 as u64)
+    }
+    if c2 != (0 as u64) {
+        volatile_write(c2 as @u64, 0xC2 as u64)
+    }
+    if c3 != (0 as u64) {
+        volatile_write(c3 as @u64, 0xC3 as u64)
+    }
+    if c1 != (0 as u64) {
+        heap_free(c1)
+    }
+    if c2 != (0 as u64) {
+        heap_free(c2)
+    }
+    if c3 != (0 as u64) {
+        heap_free(c3)
+    }
+    klog_dec("[heap2] poison ok=", bool2u64(ok))
+    klog_dec("[heap2] test ok=", bool2u64(ok))
+    // Phase 4 (terminal): deliberate large double free must halt.
+    serial_write("[heap2] deliberate large double free...\r\n")
+    let d: u64 = heap_alloc(5000 as u64)
+    if d != (0 as u64) {
+        heap_free(d)
+        heap_free(d)
+    }
+    serial_write("[heap2] UNREACHABLE: large double free not detected\r\n")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,98 @@
+// part_test.vl — partition awareness test (ROADMAP T35, gap 6.5).
+//
+// Booted from a partitioned disk image (MBR or GPT, partition at
+// LBA 2048 containing the usual VELFS1 layout): vfs_init must
+// detect the partition (log line), mount the filesystem at the
+// partition offset, read HELLO.TXT, and round-trip a fresh file
+// through create/write/sync/invalidate/reopen.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo partition test (T35) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    mut ok: bool = vfs_init()
+    let bp: u64 = heap_alloc(2048 as u64)
+    if bp == (0 as u64) {
+        ok = false
+    }
+    let fd: i64 = vfs_open("HELLO.TXT")
+    if fd < (0 as i64) {
+        ok = false
+    }
+    if fd >= (0 as i64) {
+        let got: u32 = vfs_read(fd, bp, 15 as u32)
+        mut good: bool = got == (15 as u32)
+        mut i: i32 = 0
+        loop i < 15 {
+            if volatile_read((bp + (i as u64)) as @u8) != "hello from vfs\n"[i] {
+                good = false
+            }
+            i += 1
+        }
+        if good == false {
+            ok = false
+        }
+        vfs_close(fd)
+    }
+    klog_dec("[part] hello ok=", bool2u64(ok))
+    // Write path through the partition offset, survive invalidate.
+    let fd2: i64 = vfs_create("PART.TXT", 512 as u32)
+    if fd2 < (0 as i64) {
+        ok = false
+    }
+    mut wi: u64 = 0 as u64
+    loop wi < (512 as u64) {
+        volatile_write((bp + wi) as @u8, ((wi * (5 as u64) + (9 as u64)) % (256 as u64)) as u8)
+        wi += 1
+    }
+    if fd2 >= (0 as i64) and vfs_write(fd2, bp, 512 as u32) != (512 as u32) {
+        ok = false
+    }
+    if fd2 >= (0 as i64) and vfs_fsync(fd2) == false {
+        ok = false
+    }
+    if fd2 >= (0 as i64) {
+        vfs_close(fd2)
+    }
+    vfs_invalidate_cache()
+    let fd3: i64 = vfs_open("PART.TXT")
+    if fd3 < (0 as i64) {
+        ok = false
+    }
+    if fd3 >= (0 as i64) {
+        let got3: u32 = vfs_read(fd3, bp, 512 as u32)
+        mut good3: bool = got3 == (512 as u32)
+        mut ji: u64 = 0 as u64
+        loop ji < (512 as u64) {
+            if volatile_read((bp + ji) as @u8) != (((ji * (5 as u64) + (9 as u64)) % (256 as u64)) as u8) {
+                good3 = false
+            }
+            ji += 1
+        }
+        if good3 == false {
+            ok = false
+        }
+        vfs_close(fd3)
+    }
+    klog_dec("[part] test ok=", bool2u64(ok))
+    serial_write("[part] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

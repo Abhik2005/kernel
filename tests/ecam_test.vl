@@ -1,0 +1,77 @@
+// ecam_test.vl — ECAM (MMCONFIG) test (ROADMAP T19, gaps 3.4/10.4).
+//
+// Booted on -machine q35 (i440fx has no MCFG; CF8 fallback covers
+// it, verified by the stock kernel cases). Verifies: MCFG present
+// via ACPI, enumeration through ECAM, and per-device ID/class/BAR0
+// reads identical between ECAM (pci_cfg_*) and raw CF8/CFC, plus a
+// same-value ECAM command-register write read back over CF8.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/acpi.vl"
+use "../src/drivers/pci.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act cf8_read32(bus: u32, slot: u32, fn: u32, off: u32) -> u32 {
+    let addr: u32 = (0x80000000 as u32) | (bus << (16 as u32)) | (slot << (11 as u32)) | (fn << (8 as u32)) | (off & (0xFC as u32))
+    outl(0xCF8 as u16, addr)
+    return inl(0xCFC as u16)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo ECAM test (T19) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    acpi_init(mb_info)
+    mut ok: bool = acpi_ecam_present()
+    klog_hex64("[ecam] mcfg base=", acpi_mcfg_base())
+    klog_dec("[ecam] mcfg end bus=", acpi_mcfg_end_bus())
+    let ndev: u64 = pci_enum()
+    klog_dec("[ecam] devices=", ndev)
+    if ndev < (1 as u64) {
+        ok = false
+    }
+    mut checked: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < ndev and i < (16 as u64) {
+        let key: u64 = pci_device_key(i)
+        let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+        let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+        let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+        if pci_cfg_read32(bus, slot, fn, 0 as u32) != cf8_read32(bus, slot, fn, 0 as u32) {
+            ok = false
+        }
+        if pci_cfg_read32(bus, slot, fn, 8 as u32) != cf8_read32(bus, slot, fn, 8 as u32) {
+            ok = false
+        }
+        if pci_cfg_read32(bus, slot, fn, 16 as u32) != cf8_read32(bus, slot, fn, 16 as u32) {
+            ok = false
+        }
+        if i == (0 as u64) {
+            let cmd_e: u32 = pci_cfg_read16(bus, slot, fn, 0x04 as u32)
+            pci_cfg_write16(bus, slot, fn, 0x04 as u32, cmd_e)
+            let cmd_c: u32 = cf8_read32(bus, slot, fn, 0x04 as u32) & (0xFFFF as u32)
+            if cmd_e != cmd_c {
+                ok = false
+            }
+            klog_hex64("[ecam] cmd0=", cmd_e as u64)
+        }
+        checked += 1
+        i += 1
+    }
+    klog_dec("[ecam] checked=", checked)
+    klog_dec("[ecam] test ok=", bool2u64(ok))
+    serial_write("[ecam] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

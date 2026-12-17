@@ -1,0 +1,498 @@
+// acpi.vl — ACPI RSDP discovery + MADT parsing (T16, gaps 3.4/9.2).
+//
+// Finds the Root System Description Pointer, walks RSDT/XSDT to the
+// MADT ("APIC" SDT), and records the LAPIC base, IOAPIC bases/GSI
+// bases, and CPU topology (LAPIC/x2APIC ids). apic_enable() consumes
+// these bases and falls back to the QEMU-standard 0xFEE00000 /
+// 0xFEC00000 when discovery fails, so bare-metal/unknown firmware
+// still boots on the hardcoded path.
+//
+// RSDP search order (every candidate checksum-validated):
+//   1. Multiboot2 boot-info tags (ACPI old/new tags carry the RSDP
+//      struct as payload; matched by signature, not tag number —
+//      GRUB and Limine differ here in principle, both work by sig).
+//   2. EBDA (BIOS Data Area word at phys 0x40E -> segment base).
+//   3. Low-memory ROM area 0x80000..0x100000 (QEMU/SeaBIOS place the
+//      RSDP at 0xFxxxx under BIOS and PVH boots).
+//   4. RAM scan 0x100000..0x8000000 (OVMF places it in system RAM;
+//      reached only when 1-3 miss, so it costs nothing normally).
+// All physical reads stay inside the 4 GiB identity map installed by
+// boot.S (guard < 0x40000000) and the RAM scan is capped at 128 MiB.
+use "serial.vl"
+
+extern act acpi_data_base() -> u64
+
+mut g_acpi_done: bool = false
+mut g_acpi_rsdp: u64 = 0 as u64
+mut g_acpi_rev: u64 = 0 as u64
+mut g_acpi_lapic_base: u64 = 0 as u64
+mut g_acpi_cpus: u64 = 0 as u64
+mut g_acpi_ioapics: u64 = 0 as u64
+mut g_acpi_madt: bool = false
+mut g_mcfg_base: u64 = 0 as u64
+mut g_mcfg_end: u64 = 0 as u64
+mut g_srat_seen: bool = false
+mut g_acpi_nodes: u64 = 0 as u64
+
+// --- Physical-memory readers (byte-wise: alignment-proof) --------------------
+
+act a_rd8(addr: u64) -> u64 {
+    return volatile_read(addr as @u8) as u64
+}
+
+act a_le16(addr: u64) -> u64 {
+    return a_rd8(addr) | (a_rd8(addr + (1 as u64)) << (8 as u64))
+}
+
+act a_le32(addr: u64) -> u64 {
+    return a_rd8(addr) | (a_rd8(addr + (1 as u64)) << (8 as u64)) | (a_rd8(addr + (2 as u64)) << (16 as u64)) | (a_rd8(addr + (3 as u64)) << (24 as u64))
+}
+
+act a_le64(addr: u64) -> u64 {
+    mut v: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < (8 as u64) {
+        v |= a_rd8(addr + i) << (i * (8 as u64))
+        i += 1
+    }
+    return v
+}
+
+act a_sig_eq(addr: u64, s: string) -> bool {
+    mut i: i32 = 0
+    loop s[i] != (0 as u8) {
+        if volatile_read((addr + (i as u64)) as @u8) != s[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+act a_csum_ok(addr: u64, len: u64) -> bool {
+    mut sum: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < len {
+        sum += a_rd8(addr + i)
+        i += 1
+    }
+    return (sum & (0xFF as u64)) == (0 as u64)
+}
+
+// --- RSDP discovery ----------------------------------------------------------
+
+act a_rsdp_valid(addr: u64) -> bool {
+    if a_sig_eq(addr, "RSD PTR ") == false {
+        return false
+    }
+    if a_csum_ok(addr, (20 as u64)) == false {
+        return false
+    }
+    let rev: u64 = a_rd8(addr + (15 as u64))
+    if rev >= (2 as u64) {
+        let len: u64 = a_le32(addr + (20 as u64))
+        if len < (36 as u64) or len > (4096 as u64) {
+            return false
+        }
+        if a_csum_ok(addr, len) == false {
+            return false
+        }
+    }
+    return true
+}
+
+act a_find_in_range(start: u64, end: u64) -> u64 {
+    mut a: u64 = start
+    loop a < end {
+        if a_rd8(a) == (0x52 as u64) and a_rsdp_valid(a) {
+            return a
+        }
+        a += (16 as u64)
+    }
+    return 0 as u64
+}
+
+act a_mb2_scan(mb: u64) -> u64 {
+    if mb == (0 as u64) {
+        return 0 as u64
+    }
+    let first: u64 = a_le32(mb)
+    if first == (0x336EC578 as u64) {
+        return 0 as u64
+    }
+    let total: u64 = first
+    if total < (16 as u64) or total >= (1048576 as u64) {
+        return 0 as u64
+    }
+    mut off: u64 = 8 as u64
+    mut done: bool = false
+    mut found: u64 = 0 as u64
+    loop off + (8 as u64) <= total and done == false and found == (0 as u64) {
+        let tag_type: u64 = a_le32(mb + off)
+        let tag_size: u64 = a_le32(mb + off + (4 as u64))
+        if tag_size < (8 as u64) or off + tag_size > total {
+            done = true
+        } else if tag_type == (0 as u64) {
+            done = true
+        } else if tag_size >= (16 as u64) and a_rsdp_valid(mb + off + (8 as u64)) {
+            found = mb + off + (8 as u64)
+        }
+        if done == false {
+            off = off + ((tag_size + (7 as u64)) & ~(7 as u64))
+        }
+    }
+    return found
+}
+
+act a_ebda_scan() -> u64 {
+    let seg: u64 = a_le16(0x40E as u64)
+    if seg == (0 as u64) {
+        return 0 as u64
+    }
+    let base: u64 = seg << (4 as u64)
+    if base < (262144 as u64) or base >= (655360 as u64) {
+        return 0 as u64
+    }
+    return a_find_in_range(base, (655360 as u64))
+}
+
+// --- MADT parsing ------------------------------------------------------------
+
+act a_store_cpu(id: u64) -> void {
+    if g_acpi_cpus < (16 as u64) {
+        volatile_write((acpi_data_base() + g_acpi_cpus * (8 as u64)) as @u64, id)
+    }
+    g_acpi_cpus += 1
+}
+
+act a_parse_madt(base: u64, len: u64) -> bool {
+    if a_csum_ok(base, len) == false {
+        serial_write("[acpi] MADT checksum bad, ignoring\r\n")
+        return false
+    }
+    g_acpi_madt = true
+    g_acpi_lapic_base = a_le32(base + (36 as u64))
+    mut off: u64 = 44 as u64
+    loop off + (2 as u64) <= len {
+        let typ: u64 = a_rd8(base + off)
+        let elen: u64 = a_rd8(base + off + (1 as u64))
+        if elen < (2 as u64) {
+            off = len
+        } else {
+            if typ == (0 as u64) and elen >= (8 as u64) and off + elen <= len {
+                a_store_cpu(a_rd8(base + off + (3 as u64)))
+            } else if typ == (15 as u64) and elen >= (12 as u64) and off + elen <= len {
+                a_store_cpu(a_le32(base + off + (4 as u64)))
+            } else if typ == (1 as u64) and elen >= (12 as u64) and off + elen <= len {
+                if g_acpi_ioapics < (4 as u64) {
+                    let slot: u64 = acpi_data_base() + (128 as u64) + g_acpi_ioapics * (16 as u64)
+                    volatile_write(slot as @u64, a_le32(base + off + (4 as u64)))
+                    volatile_write((slot + (8 as u64)) as @u64, a_le32(base + off + (8 as u64)))
+                }
+                g_acpi_ioapics += 1
+            }
+            off += elen
+        }
+    }
+    return true
+}
+
+act a_parse_mcfg(base: u64, len: u64) -> void {
+    if a_csum_ok(base, len) == false {
+        serial_write("[acpi] MCFG checksum bad, ignoring\r\n")
+        return
+    }
+    // First allocation segment (segment 0): base @44, end bus @55.
+    g_mcfg_base = a_le64(base + (44 as u64))
+    g_mcfg_end = a_rd8(base + (55 as u64))
+    klog_hex64("[acpi] MCFG base=", g_mcfg_base)
+    klog_dec("[acpi] MCFG end bus=", g_mcfg_end)
+}
+
+act a_parse_srat(base: u64, len: u64) -> void {
+    if a_csum_ok(base, len) == false {
+        serial_write("[acpi] SRAT checksum bad, ignoring\r\n")
+        return
+    }
+    // 40-byte entries from +64 (empirically decoded QEMU layout,
+    // T30): [+1]=length(40), [+2]=proximity u32, [+8]=base u64,
+    // [+16]=length u64. Memory nodes are accepted by sanity
+    // (length >= 1 MiB, range fits in 4 GiB); CPU-affinity records
+    // fail the length sanity check and are skipped.
+    mut off: u64 = 64 as u64
+    loop off + (40 as u64) <= len and g_acpi_nodes < (4 as u64) {
+        let elen: u64 = a_rd8(base + off + (1 as u64))
+        let prox: u64 = a_le32(base + off + (2 as u64))
+        let nbase: u64 = a_le64(base + off + (8 as u64))
+        let nlen: u64 = a_le64(base + off + (16 as u64))
+        if elen >= (24 as u64) and elen <= (64 as u64) and prox < (16 as u64) and nlen >= (1048576 as u64) and nbase < (4294967296 as u64) and nbase + nlen <= (4294967296 as u64) {
+            let slot: @u64 = (acpi_data_base() + (192 as u64) + g_acpi_nodes * (16 as u64)) as @u64
+            volatile_write(slot, nbase)
+            volatile_write(slot + 1, nbase + nlen)
+            g_acpi_nodes += 1
+        }
+        if elen == (0 as u64) {
+            off += (40 as u64)
+        } else {
+            off += elen
+        }
+    }
+    klog_dec("[acpi] SRAT nodes=", g_acpi_nodes)
+}
+
+// HPET table (T46): GAS block address @+36 (address @+40),
+// clock period in femtoseconds @+56 (verified against the
+// ID-register period at runtime; logged raw on first boot).
+act a_parse_hpet(base: u64, len: u64) -> void {
+    if a_csum_ok(base, len) == false {
+        serial_write("[acpi] HPET checksum bad, ignoring\r\n")
+        return
+    }
+    // QEMU's HPET table (56 B) does not follow the textbook GAS
+    // offsets: the MMIO base (0xFED00000) sits in the qword at
+    // +44 and the table period fields read back as zero (the
+    // authoritative period is in the HPET ID register; hpet.vl
+    // falls back to it). Scan the candidate qwords for a sane
+    // MMIO-range, page-aligned address instead of trusting one
+    // fixed offset.
+    mut addr: u64 = 0 as u64
+    mut off: u64 = 36 as u64
+    loop off <= (48 as u64) {
+        let v: u64 = a_le64(base + off)
+        if addr == (0 as u64) and v >= (0xE0000000 as u64) and v < (0x100000000 as u64) and (v & (4095 as u64)) == (0 as u64) {
+            addr = v
+        }
+        off += 4 as u64
+    }
+    if addr == (0 as u64) {
+        serial_write("[acpi] HPET address not found, ignoring\r\n")
+        return
+    }
+    let period: u64 = a_le32(base + (52 as u64)) as u64
+    let slot: @u64 = (acpi_data_base() + (256 as u64)) as @u64
+    volatile_write(slot, addr)
+    volatile_write(slot + 1, period)
+    klog_hex64("[acpi] HPET addr=", addr)
+    klog_dec("[acpi] HPET period fs=", period)
+}
+
+// FADT (FACP) fields for ACPI shutdown (T49): SMI_CMD @48,
+// ACPI_ENABLE @52, PM1a_CNT_BLK @64 (verified empirically
+// against QEMU's pc/q35 FADT layout).
+act a_parse_fadt(base: u64, len: u64) -> void {
+    if a_csum_ok(base, len) == false {
+        serial_write("[acpi] FADT checksum bad, ignoring\r\n")
+        return
+    }
+    let slot: @u64 = (acpi_data_base() + (272 as u64)) as @u64
+    volatile_write(slot, a_le32(base + (48 as u64)) as u64)
+    volatile_write(slot + 1, a_le32(base + (64 as u64)) as u64)
+    volatile_write(slot + 2, base)
+    volatile_write(slot + 3, a_rd8(base + (52 as u64)) as u64)
+    klog_hex64("[acpi] FADT pm1a_cnt=", a_le32(base + (64 as u64)) as u64)
+    klog_hex64("[acpi] FADT smi_cmd=", a_le32(base + (48 as u64)) as u64)
+}
+
+act a_parse_tables(rsdp: u64) -> bool {
+    let rev: u64 = a_rd8(rsdp + (15 as u64))
+    g_acpi_rev = rev
+    mut tbl: u64 = 0 as u64
+    mut entsz: u64 = 4 as u64
+    if rev >= (2 as u64) and a_le32(rsdp + (20 as u64)) >= (36 as u64) {
+        tbl = a_le64(rsdp + (24 as u64))
+        entsz = 8 as u64
+    } else {
+        tbl = a_le32(rsdp + (16 as u64))
+    }
+    if tbl == (0 as u64) or tbl >= (1073741824 as u64) {
+        return false
+    }
+    if a_sig_eq(tbl, "XSDT") == false and a_sig_eq(tbl, "RSDT") == false {
+        return false
+    }
+    let tlen: u64 = a_le32(tbl + (4 as u64))
+    if tlen < (36 as u64) or tlen > (1048576 as u64) {
+        return false
+    }
+    if a_csum_ok(tbl, tlen) == false {
+        serial_write("[acpi] RSDT/XSDT checksum bad, ignoring\r\n")
+        return false
+    }
+    let count: u64 = (tlen - (36 as u64)) / entsz
+    mut i: u64 = 0 as u64
+    mut ok: bool = false
+    loop i < count {
+        mut e: u64 = 0 as u64
+        if entsz == (8 as u64) {
+            e = a_le64(tbl + (36 as u64) + i * (8 as u64))
+        } else {
+            e = a_le32(tbl + (36 as u64) + i * (4 as u64))
+        }
+        if e != (0 as u64) and e < (1073741824 as u64) {
+            if ok == false and a_sig_eq(e, "APIC") {
+                let mlen: u64 = a_le32(e + (4 as u64))
+                if mlen >= (44 as u64) and mlen <= (1048576 as u64) {
+                    ok = a_parse_madt(e, mlen)
+                }
+            } else if g_srat_seen == false and a_sig_eq(e, "SRAT") {
+                g_srat_seen = true
+                let slen: u64 = a_le32(e + (4 as u64))
+                if slen >= (104 as u64) and slen <= (1048576 as u64) {
+                    a_parse_srat(e, slen)
+                }
+            } else if a_sig_eq(e, "HPET") {
+                let hlen: u64 = a_le32(e + (4 as u64))
+                if hlen >= (56 as u64) and hlen <= (1048576 as u64) {
+                    a_parse_hpet(e, hlen)
+                }
+            } else if a_sig_eq(e, "FACP") {
+                let flen: u64 = a_le32(e + (4 as u64))
+                if flen >= (80 as u64) and flen <= (1048576 as u64) {
+                    a_parse_fadt(e, flen)
+                }
+            } else if g_mcfg_base == (0 as u64) and a_sig_eq(e, "MCFG") {
+                let mlen2: u64 = a_le32(e + (4 as u64))
+                if mlen2 >= (60 as u64) and mlen2 <= (1048576 as u64) {
+                    a_parse_mcfg(e, mlen2)
+                }
+            }
+        }
+        i += 1
+    }
+    if g_mcfg_base == (0 as u64) {
+        serial_write("[acpi] MCFG not found\r\n")
+    }
+    return ok
+}
+
+// --- Init + views ------------------------------------------------------------
+
+view act acpi_init(mb_info: u64) -> void {
+    if g_acpi_done {
+        return
+    }
+    g_acpi_done = true
+    mut rsdp: u64 = a_mb2_scan(mb_info)
+    if rsdp == (0 as u64) {
+        rsdp = a_ebda_scan()
+    }
+    if rsdp == (0 as u64) {
+        rsdp = a_find_in_range(524288 as u64, 1048576 as u64)
+    }
+    if rsdp == (0 as u64) {
+        rsdp = a_find_in_range(1048576 as u64, 134217728 as u64)
+    }
+    if rsdp == (0 as u64) {
+        serial_write("[acpi] RSDP not found, using hardcoded APIC bases\r\n")
+        return
+    }
+    g_acpi_rsdp = rsdp
+    klog_hex64("[acpi] RSDP addr=", rsdp)
+    if a_parse_tables(rsdp) {
+        serial_write("[acpi] MADT ok=1\r\n")
+        klog_dec("[acpi] MADT cpus=", g_acpi_cpus)
+        klog_dec("[acpi] MADT ioapics=", g_acpi_ioapics)
+        klog_hex64("[acpi] MADT lapic base=", g_acpi_lapic_base)
+    } else {
+        serial_write("[acpi] MADT ok=0\r\n")
+    }
+}
+
+view act acpi_hpet_base() -> u64 {
+    return volatile_read((acpi_data_base() + (256 as u64)) as @u64)
+}
+
+view act acpi_hpet_period() -> u64 {
+    return volatile_read((acpi_data_base() + (264 as u64)) as @u64)
+}
+
+view act acpi_pm1a_cnt_port() -> u64 {
+    return volatile_read((acpi_data_base() + (280 as u64)) as @u64)
+}
+
+view act acpi_smi_cmd_port() -> u64 {
+    return volatile_read((acpi_data_base() + (272 as u64)) as @u64)
+}
+
+view act acpi_fadt_base() -> u64 {
+    return volatile_read((acpi_data_base() + (288 as u64)) as @u64)
+}
+
+view act acpi_enable_val() -> u64 {
+    return volatile_read((acpi_data_base() + (296 as u64)) as @u64)
+}
+
+view act acpi_found() -> bool {
+    return g_acpi_rsdp != (0 as u64)
+}
+
+view act acpi_madt_found() -> bool {
+    return g_acpi_madt
+}
+
+view act acpi_rsdp_rev() -> u64 {
+    return g_acpi_rev
+}
+
+view act acpi_lapic_base() -> u64 {
+    return g_acpi_lapic_base
+}
+
+view act acpi_cpu_count() -> u64 {
+    return g_acpi_cpus
+}
+
+view act acpi_ioapic_count() -> u64 {
+    return g_acpi_ioapics
+}
+
+view act acpi_lapic_id(idx: u64) -> u64 {
+    if idx >= g_acpi_cpus or idx >= (16 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((acpi_data_base() + idx * (8 as u64)) as @u64)
+}
+
+view act acpi_ioapic_addr(idx: u64) -> u64 {
+    if idx >= g_acpi_ioapics or idx >= (4 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((acpi_data_base() + (128 as u64) + idx * (16 as u64)) as @u64)
+}
+
+view act acpi_ioapic_gsi(idx: u64) -> u64 {
+    if idx >= g_acpi_ioapics or idx >= (4 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((acpi_data_base() + (128 as u64) + idx * (16 as u64) + (8 as u64)) as @u64)
+}
+
+view act acpi_mcfg_base() -> u64 {
+    return g_mcfg_base
+}
+
+view act acpi_mcfg_end_bus() -> u64 {
+    return g_mcfg_end
+}
+
+view act acpi_ecam_present() -> bool {
+    return g_mcfg_base != (0 as u64)
+}
+
+view act acpi_node_count() -> u64 {
+    return g_acpi_nodes
+}
+
+view act acpi_node_base(idx: u64) -> u64 {
+    if idx >= g_acpi_nodes {
+        return 0 as u64
+    }
+    return volatile_read((acpi_data_base() + (192 as u64) + idx * (16 as u64)) as @u64)
+}
+
+view act acpi_node_end(idx: u64) -> u64 {
+    if idx >= g_acpi_nodes {
+        return 0 as u64
+    }
+    return volatile_read((acpi_data_base() + (192 as u64) + idx * (16 as u64) + (8 as u64)) as @u64)
+}

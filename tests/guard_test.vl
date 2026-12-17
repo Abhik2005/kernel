@@ -1,0 +1,28 @@
+// guard_test.vl — kernel stack sentinel test (ROADMAP T51).
+//
+// Corrupts the boot-stack bottom sentinel of the main thread,
+// then sleeps: the next timer tick's sched_check_stacks must
+// detect it, print "[stack] kernel stack overflow", and halt.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo stack guard test (T51) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    sched_init(2 as u64)
+    asm("sti")
+    serial_write("[guard] corrupting boot stack sentinel\r\n")
+    volatile_write(sched_stack_bottom(0 as u64) as @u64, 0 as u64)
+    sched_sleep(100 as u64)
+    serial_write("[guard] UNREACHABLE: overflow not detected\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

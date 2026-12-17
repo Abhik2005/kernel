@@ -1,0 +1,55 @@
+// lru_test.vl — VFS cache LRU eviction test (ROADMAP T69).
+//
+// Fills all 8 cache slots with sectors 100..107, refreshes 100
+// (making 101 the LRU victim), loads 108 (must evict 101),
+// then probes: 101 misses, 100 and 108 hit. Hits are counted
+// via vfs_cache_hits deltas.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vfs.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS cache LRU test (T69) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = vfs_init()
+    mut s: u64 = 100 as u64
+    loop s <= (107 as u64) {
+        vfs_cache_access(s)
+        s += 1
+    }
+    let h0: u64 = vfs_cache_hits()
+    vfs_cache_access(100 as u64)
+    let h1: u64 = vfs_cache_hits()
+    vfs_cache_access(108 as u64)
+    let h2: u64 = vfs_cache_hits()
+    vfs_cache_access(101 as u64)
+    let h3: u64 = vfs_cache_hits()
+    vfs_cache_access(100 as u64)
+    let h4: u64 = vfs_cache_hits()
+    vfs_cache_access(108 as u64)
+    let h5: u64 = vfs_cache_hits()
+    let seq_ok: bool = h1 == h0 + (1 as u64) and h2 == h1 and h3 == h2 and h4 == h3 + (1 as u64) and h5 == h4 + (1 as u64)
+    klog_dec("[lru] hits0=", h0)
+    klog_dec("[lru] hits final=", h5)
+    klog_dec("[lru] sequence ok=", bool2u64(seq_ok))
+    if seq_ok == false {
+        ok = false
+    }
+    klog_dec("[lru] test ok=", bool2u64(ok))
+    serial_write("[lru] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

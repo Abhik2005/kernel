@@ -1,0 +1,4 @@
+// Spike helper module (relative use).
+view act helper_putc_ok() -> bool {
+    return true
+}

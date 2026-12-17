@@ -1,0 +1,69 @@
+// hpet.vl — HPET (High Precision Event Timer) driver (ROADMAP
+// T46, gap 10.5). Discovery comes from the ACPI HPET table
+// (parsed in acpi.vl into acpi_data+256); this module maps the
+// register page, derives the counter frequency from the clock
+// period, enables the main counter, and exposes monotonic
+// ticks. The LAPIC timer remains the scheduling clock (T15
+// calibration); HPET provides an independent wall/monotonic
+// reference.
+use "serial.vl"
+use "acpi.vl"
+use "../mm/vmm.vl"
+
+mut g_hpet_va: u64 = 0 as u64
+mut g_hpet_hz: u64 = 0 as u64
+mut g_hpet_ok: bool = false
+
+view act hpet_present() -> bool {
+    return g_hpet_ok
+}
+
+view act hpet_hz() -> u64 {
+    return g_hpet_hz
+}
+
+view act hpet_ticks() -> u64 {
+    if g_hpet_ok == false {
+        return 0 as u64
+    }
+    return volatile_read((g_hpet_va + (240 as u64)) as @u64)
+}
+
+view act hpet_init() -> bool {
+    let base: u64 = acpi_hpet_base()
+    if base == (0 as u64) {
+        serial_write("[hpet] not present\r\n")
+        return false
+    }
+    mut va: u64 = base
+    if base >= (4294967296 as u64) {
+        va = 0xE1000000 as u64
+        if vmm_map(va, base, 0x13 as u64) == false {
+            serial_write("[hpet] map failed\r\n")
+            return false
+        }
+    }
+    let id: u64 = volatile_read(va as @u64)
+    klog_hex64("[hpet] id=", id)
+    mut period: u64 = acpi_hpet_period()
+    if period == (0 as u64) {
+        period = (id >> (32 as u64)) & (4294967295 as u64)
+    }
+    if period == (0 as u64) {
+        serial_write("[hpet] zero clock period\r\n")
+        return false
+    }
+    g_hpet_hz = 1000000000000000 as u64 / period
+    // Enable the main counter (config register 0x10, bit 0).
+    let cfg: u32 = volatile_read((va + (16 as u64)) as @u32)
+    if (cfg & (1 as u32)) == (0 as u32) {
+        volatile_write((va + (16 as u64)) as @u32, cfg | (1 as u32))
+    }
+    g_hpet_va = va
+    g_hpet_ok = true
+    klog_hex64("[hpet] base=", base)
+    klog_dec("[hpet] hz=", g_hpet_hz)
+    let t0: u64 = volatile_read((va + (240 as u64)) as @u64)
+    klog_hex64("[hpet] counter=", t0)
+    return true
+}

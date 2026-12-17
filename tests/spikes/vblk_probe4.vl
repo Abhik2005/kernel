@@ -1,0 +1,64 @@
+// vblk_probe4.vl — magic-write probe for common-cfg offsets (T47).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/apic.vl"
+
+act c32(base: u64, off: u64) -> u32 {
+    return volatile_read((base + off) as @u32)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo virtio probe4 (T47) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    pci_enum()
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            if (pci_cfg_read32(bus, slot, fn, 0 as u32) & (65535 as u32)) == (0x1AF4 as u32) {
+                let base: u64 = pci_device_bar(idx, 4 as u64)
+                volatile_write(base as @u32, 0 as u32)
+                serial_write("[p4] sel0 qsize@4=")
+                klog_hex64("", c32(base, 4 as u64) as u64)
+                mut off: u64 = 16 as u64
+                loop off <= (52 as u64) {
+                    let magic: u32 = (0xCAFEB000 as u32) + (off as u32)
+                    volatile_write((base + off) as @u32, magic)
+                    serial_write("[p4] wr@")
+                    klog_dec("", off)
+                    klog_hex64("", c32(base, off) as u64)
+                    off += 4 as u64
+                }
+                volatile_write((base + (10 as u64)) as @u16, 1 as u16)
+                serial_write("[p4] @8 after en=1:")
+                klog_hex64("", c32(base, 8 as u64) as u64)
+                mut soff: u64 = 60 as u64
+                loop soff <= (88 as u64) {
+                    volatile_write((base + soff) as @u8, 15 as u8)
+                    serial_write("[p4] status?@")
+                    klog_dec("", soff)
+                    serial_write("[p4] read=")
+                    klog_dec("", volatile_read((base + soff) as @u8) as u64)
+                    soff += 4 as u64
+                }
+                found = true
+            }
+        }
+        idx += 1
+    }
+    serial_write("[p4] done\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

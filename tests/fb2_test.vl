@@ -1,0 +1,83 @@
+// fb2_test.vl — framebuffer maturity test (ROADMAP T45, gap 10.3).
+//
+// Verifies: lowercase glyphs render (non-blank and distinct from
+// uppercase), and the console scrolls instead of clearing when
+// the bottom is reached (60 lines written -> >= 12 scrolls, the
+// final END line sits one line above the bottom, cursor back at
+// the bottom row). Pixel evidence is read back through
+// fb_pixel_at; the run_all case also screendumps.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/drivers/fb.vl"
+use "../src/drivers/pci.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+// White-pixel count in the 8x8 glyph cell at (cellx, celly).
+act cell_white(cellx: u64, celly: u64) -> u64 {
+    mut n: u64 = 0 as u64
+    mut r: u64 = 0 as u64
+    loop r < (8 as u64) {
+        mut c: u64 = 0 as u64
+        loop c < (8 as u64) {
+            if fb_pixel_at(cellx * (8 as u64) + c, celly * (16 as u64) + r) == (0xFFFFFF as u32) {
+                n += 1
+            }
+            c += 1
+        }
+        r += 1
+    }
+    return n
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo framebuffer maturity test (T45) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    pci_enum()
+    mut ok: bool = fb_init(mb_info)
+    fb_clear()
+    fb_write("aA\n")
+    let wa: u64 = cell_white(0 as u64, 0 as u64)
+    let wa_up: u64 = cell_white(1 as u64, 0 as u64)
+    let lower_ok: bool = wa > (0 as u64) and wa_up > (0 as u64) and wa != wa_up
+    klog_dec("[fb2] lower a white=", wa)
+    klog_dec("[fb2] upper A white=", wa_up)
+    klog_dec("[fb2] lowercase ok=", bool2u64(lower_ok))
+    if lower_ok == false {
+        ok = false
+    }
+    fb_clear()
+    mut ln: u64 = 0 as u64
+    loop ln < (60 as u64) {
+        fb_write("x\n")
+        ln += 1
+    }
+    fb_write("END\n")
+    let scrolls: u64 = fb_scroll_count()
+    let cury: u64 = fb_cursor_y()
+    let end_white: u64 = cell_white(0 as u64, (46 as u64))
+    let scroll_ok: bool = scrolls >= (12 as u64) and cury == (752 as u64) and end_white > (0 as u64)
+    klog_dec("[fb2] scrolls=", scrolls)
+    klog_dec("[fb2] cursor y=", cury)
+    klog_dec("[fb2] END cell white=", end_white)
+    klog_dec("[fb2] scroll ok=", bool2u64(scroll_ok))
+    if scroll_ok == false {
+        ok = false
+    }
+    klog_dec("[fb2] test ok=", bool2u64(ok))
+    serial_write("[fb2] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

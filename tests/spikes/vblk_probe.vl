@@ -1,0 +1,103 @@
+// vblk_probe.vl — virtio-blk-pci register layout probe (ROADMAP T47).
+//
+// Diagnostic test (not in the default suite): finds the virtio-blk
+// device, dumps its BARs, PCI capability chain, and the modern
+// common/notify/device config regions so the driver offsets can
+// be decoded empirically against QEMU's device model.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/apic.vl"
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo virtio-blk probe (T47) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    let n: u64 = pci_enum()
+    klog_dec("[probe] devices=", n)
+    mut idx: u64 = 0 as u64
+    loop idx < (16 as u64) {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            let vid: u64 = (id32 & (65535 as u32)) as u64
+            let did: u64 = (id32 >> (16 as u32)) as u64
+            if vid == (0x1AF4 as u64) {
+                serial_write("[probe] virtio bus/slot/fn/dev=")
+                klog_dec("", bus as u64)
+                klog_dec("", slot as u64)
+                klog_dec("", fn as u64)
+                klog_dec("", did)
+                mut b: u64 = 0 as u64
+                loop b < (6 as u64) {
+                    serial_write("[probe] BAR")
+                    klog_dec("", b)
+                    klog_hex64("", pci_device_bar(idx, b))
+                    b += 1
+                }
+                mut coff: u64 = (pci_cfg_read32(bus, slot, fn, (0x34 as u32)) & (255 as u32)) as u64
+                serial_write("[probe] cap head=")
+                klog_dec("", coff)
+                mut guard: u64 = 0 as u64
+                loop coff != (0 as u64) and guard < (16 as u64) {
+                    let coff32: u32 = coff as u32
+                    let cap0: u32 = pci_cfg_read32(bus, slot, fn, coff32)
+                    let cid: u64 = (cap0 & (255 as u32)) as u64
+                    let clen: u64 = ((cap0 >> (16 as u32)) & (255 as u32)) as u64
+                    let nxt: u64 = ((cap0 >> (8 as u32)) & (255 as u32)) as u64
+                    serial_write("[probe] cap at=")
+                    klog_dec("", coff)
+                    serial_write("[probe] id len next=")
+                    klog_dec("", cid)
+                    klog_dec("", clen)
+                    klog_dec("", nxt)
+                    if cid == (9 as u64) {
+                        let ctype: u64 = ((cap0 >> (24 as u32)) & (255 as u32)) as u64
+                        let cbar: u64 = (pci_cfg_read32(bus, slot, fn, coff32 + (4 as u32)) & (255 as u32)) as u64
+                        let coff2: u64 = pci_cfg_read32(bus, slot, fn, coff32 + (8 as u32)) as u64
+                        let clen2: u64 = pci_cfg_read32(bus, slot, fn, coff32 + (12 as u32)) as u64
+                        serial_write("[probe] vcap type bar off len=")
+                        klog_dec("", ctype)
+                        klog_dec("", cbar)
+                        klog_hex64("", coff2)
+                        klog_dec("", clen2)
+                        let base: u64 = pci_device_bar(idx, cbar)
+                        if ctype == (1 as u64) {
+                            mut o: u64 = 0 as u64
+                            loop o < (96 as u64) {
+                                serial_write("[probe] common+")
+                                klog_dec("", o)
+                                klog_hex64("", volatile_read((base + coff2 + o) as @u64))
+                                o += 8 as u64
+                            }
+                        }
+                        if ctype == (4 as u64) {
+                            mut o2: u64 = 0 as u64
+                            loop o2 < (32 as u64) {
+                                serial_write("[probe] devicecfg+")
+                                klog_dec("", o2)
+                                klog_hex64("", volatile_read((base + coff2 + o2) as @u64))
+                                o2 += 8 as u64
+                            }
+                        }
+                    }
+                    coff = nxt
+                    guard += 1
+                }
+            }
+        }
+        idx += 1
+    }
+    serial_write("[probe] done\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,622 @@
+// net.vl — minimal IPv4 stack: loopback + e1000, UDP, ICMP echo,
+// ARP cache, socket table (ROADMAP T48, gap 15.2).
+//
+// Lite scope: IPv4/UDP/ICMP only (no TCP, no fragmentation, no
+// routing beyond the local subnet + 10.0.2.2 gateway for the
+// QEMU slirp net). Sockets live in GAS (net_socks, 4 slots x 640B
+// with a single-packet mailbox each); fds presented to userland
+// are 100+slot. Own IPv4: 10.0.2.15 when an e1000 is present,
+// else 127.0.0.1 only (loopback /8 always delivers locally).
+// Errors are returned as negative Linux errno values.
+use "../drivers/serial.vl"
+use "../drivers/virtio_net.vl"
+use "../arch/x86_64/cpu.vl"
+use "../mm/pmm.vl"
+
+extern act net_pkt_tx_base() -> u64
+extern act net_pkt_rx_base() -> u64
+extern act net_socks_base() -> u64
+
+mut g_our_ip: u64 = 2130706433 as u64
+mut g_net_ready: bool = false
+mut g_ip_id: u64 = 1 as u64
+mut g_arp_ip: u64 = 0 as u64
+mut g_arp_mac: u64 = 0 as u64
+mut g_arp_valid: bool = false
+mut g_eph_next: u64 = 49152 as u64
+mut g_net_drops: u64 = 0 as u64
+mut g_txbuf_phys: u64 = 0 as u64
+
+// TX frame buffer must be a PHYSICAL page: .bss VAs are
+// higher-half (0xFFFF...), which device DMA cannot use. PMM
+// pages are identity-mapped supervisor RAM (phys == VA there).
+act net_txbuf() -> u64 {
+    return g_txbuf_phys
+}
+
+act net_rxbuf() -> u64 {
+    return net_pkt_rx_base()
+}
+
+act sock_field(fd: u64, off: u64) -> u64 {
+    return volatile_read((net_socks_base() + (fd - (100 as u64)) * (640 as u64) + off) as @u64)
+}
+
+act sock_set(fd: u64, off: u64, v: u64) -> void {
+    volatile_write((net_socks_base() + (fd - (100 as u64)) * (640 as u64) + off) as @u64, v)
+}
+
+act sock_payload(fd: u64) -> u64 {
+    return net_socks_base() + (fd - (100 as u64)) * (640 as u64) + (64 as u64)
+}
+
+act net_slot_ok(fd: u64) -> bool {
+    if fd < (100 as u64) or fd >= (104 as u64) {
+        return false
+    }
+    return sock_field(fd, 0 as u64) == (1 as u64)
+}
+
+view act net_our_ip() -> u64 {
+    return g_our_ip
+}
+
+view act net_arp_lookup(ip: u64) -> u64 {
+    return arp_resolve(ip)
+}
+
+view act net_init() -> bool {
+    if g_net_ready {
+        return true
+    }
+    g_net_ready = true
+    g_txbuf_phys = pmm_alloc_page()
+    if nic_init() {
+        g_our_ip = 167772687 as u64
+    }
+    klog_hex64("[net] our ip=", g_our_ip)
+    serial_write("[net] ready (loopback + ipv4/udp/icmp)\r\n")
+    return true
+}
+
+// --- Byte helpers ------------------------------------------------------------
+
+act put16be(addr: u64, off: u64, v: u64) -> void {
+    volatile_write((addr + off) as @u8, ((v >> (8 as u64)) & (255 as u64)) as u8)
+    volatile_write((addr + off + (1 as u64)) as @u8, (v & (255 as u64)) as u8)
+}
+
+act get16be(addr: u64, off: u64) -> u64 {
+    let hi: u64 = volatile_read((addr + off) as @u8) as u64
+    let lo: u64 = volatile_read((addr + off + (1 as u64)) as @u8) as u64
+    return (hi << (8 as u64)) | lo
+}
+
+act put_ip(addr: u64, off: u64, ip: u64) -> void {
+    volatile_write((addr + off) as @u8, ((ip >> (24 as u64)) & (255 as u64)) as u8)
+    volatile_write((addr + off + (1 as u64)) as @u8, ((ip >> (16 as u64)) & (255 as u64)) as u8)
+    volatile_write((addr + off + (2 as u64)) as @u8, ((ip >> (8 as u64)) & (255 as u64)) as u8)
+    volatile_write((addr + off + (3 as u64)) as @u8, (ip & (255 as u64)) as u8)
+}
+
+act get_ip(addr: u64, off: u64) -> u64 {
+    let a: u64 = volatile_read((addr + off) as @u8) as u64
+    let b: u64 = volatile_read((addr + off + (1 as u64)) as @u8) as u64
+    let c: u64 = volatile_read((addr + off + (2 as u64)) as @u8) as u64
+    let d: u64 = volatile_read((addr + off + (3 as u64)) as @u8) as u64
+    return (a << (24 as u64)) | (b << (16 as u64)) | (c << (8 as u64)) | d
+}
+
+act csum_add(sum: u64, v: u64) -> u64 {
+    mut s: u64 = sum + v
+    s = (s & (65535 as u64)) + (s >> (16 as u64))
+    return s
+}
+
+act ip_checksum(addr: u64, len: u64) -> u64 {
+    mut sum: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i + (1 as u64) < len {
+        sum = csum_add(sum, get16be(addr, i))
+        i += 2
+    }
+    if i < len {
+        sum = csum_add(sum, ((volatile_read((addr + i) as @u8) as u64) << (8 as u64)))
+    }
+    sum = (sum & (65535 as u64)) + (sum >> (16 as u64))
+    return (~sum) & (65535 as u64)
+}
+
+act copy_bytes(dst: u64, src: u64, len: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < len {
+        volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+        i += 1
+    }
+}
+
+act zero_bytes(dst: u64, len: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < len {
+        volatile_write((dst + i) as @u8, 0 as u8)
+        i += 1
+    }
+}
+
+act mac_byte(i: u64) -> u64 {
+    return (nic_mac() >> (i * (8 as u64))) & (255 as u64)
+}
+
+// --- Ethernet / ARP ----------------------------------------------------------
+
+act eth_write_hdr(frame: u64, dst_mac: u64, ethertype: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (6 as u64) {
+        let b: u64 = (dst_mac >> (i * (8 as u64))) & (255 as u64)
+        volatile_write((frame + i) as @u8, b as u8)
+        i += 1
+    }
+    mut j: u64 = 0 as u64
+    loop j < (6 as u64) {
+        volatile_write((frame + (6 as u64) + j) as @u8, mac_byte(j) as u8)
+        j += 1
+    }
+    put16be(frame, 12 as u64, ethertype)
+}
+
+act eth_send_packed(dst_mac: u64, ethertype: u64, payload64: u64, len: u64) -> bool {
+    let frame: u64 = net_txbuf()
+    eth_write_hdr(frame, dst_mac, ethertype)
+    copy_bytes(frame + (14 as u64), payload64, len)
+    mut total: u64 = (14 as u64) + len
+    if total < (60 as u64) {
+        zero_bytes(frame + total, (60 as u64) - total)
+        total = 60 as u64
+    }
+    return nic_send(frame, total)
+}
+
+act arp_input(p: u64, len: u64) -> void {
+    if len < (28 as u64) {
+        return
+    }
+    let oper: u64 = get16be(p, 6 as u64)
+    let sender_ip: u64 = get_ip(p, 14 as u64)
+    let target_ip: u64 = get_ip(p, 24 as u64)
+    mut smac: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < (6 as u64) {
+        smac = smac | ((volatile_read((p + (8 as u64) + i) as @u8) as u64) << (i * (8 as u64)))
+        i += 1
+    }
+    if oper == (2 as u64) {
+        g_arp_ip = sender_ip
+        g_arp_mac = smac
+        g_arp_valid = true
+        klog_hex64("[net] arp learned=", sender_ip)
+        return
+    }
+    if oper == (1 as u64) and target_ip == g_our_ip {
+        let frame: u64 = net_txbuf()
+        eth_write_hdr(frame, smac, 2054 as u64)
+        let b: u64 = frame + (14 as u64)
+        put16be(b, 0 as u64, 1 as u64)
+        put16be(b, 2 as u64, 2048 as u64)
+        volatile_write((b + (4 as u64)) as @u8, 6 as u8)
+        volatile_write((b + (5 as u64)) as @u8, 4 as u8)
+        put16be(b, 6 as u64, 2 as u64)
+        mut j: u64 = 0 as u64
+        loop j < (6 as u64) {
+            volatile_write((b + (8 as u64) + j) as @u8, mac_byte(j) as u8)
+            j += 1
+        }
+        put_ip(b, 14 as u64, g_our_ip)
+        copy_bytes(b + (18 as u64), p + (8 as u64), 6 as u64)
+        put_ip(b, 24 as u64, sender_ip)
+        nic_send(frame, 42 as u64)
+    }
+}
+
+act arp_resolve(ip: u64) -> u64 {
+    if g_arp_valid and g_arp_ip == ip {
+        return g_arp_mac
+    }
+    // Off-subnet destinations go via the 10.0.2.2 gateway MAC.
+    mut want: u64 = ip
+    if (ip & (4294967040 as u64)) != (167772160 as u64) {
+        want = 167772674 as u64
+    }
+    if g_arp_valid and g_arp_ip == want {
+        return g_arp_mac
+    }
+    let scratch: u64 = net_rxbuf()
+    put16be(scratch, 0 as u64, 1 as u64)
+    put16be(scratch, 2 as u64, 2048 as u64)
+    volatile_write((scratch + (4 as u64)) as @u8, 6 as u8)
+    volatile_write((scratch + (5 as u64)) as @u8, 4 as u8)
+    put16be(scratch, 6 as u64, 1 as u64)
+    mut j: u64 = 0 as u64
+    loop j < (6 as u64) {
+        volatile_write((scratch + (8 as u64) + j) as @u8, mac_byte(j) as u8)
+        j += 1
+    }
+    put_ip(scratch, 14 as u64, g_our_ip)
+    zero_bytes(scratch + (18 as u64), 6 as u64)
+    put_ip(scratch, 24 as u64, want)
+    mut tries: u64 = 0 as u64
+    loop tries < (300 as u64) {
+        if tries % (60 as u64) == (0 as u64) {
+            eth_send_packed(281474976710655 as u64, 2054 as u64, scratch, 28 as u64)
+        }
+        net_poll()
+        if g_arp_valid and (g_arp_ip == want or g_arp_ip == ip) {
+            return g_arp_mac
+        }
+        sched_yield()
+        tries += 1
+    }
+    return 0 as u64
+}
+
+// --- IPv4 --------------------------------------------------------------------
+
+act ipv4_input(pkt: u64, len: u64) -> void {
+    if len < (20 as u64) {
+        return
+    }
+    let ihl: u64 = ((volatile_read(pkt as @u8) as u64) & (15 as u64)) * (4 as u64)
+    if ihl < (20 as u64) or len < ihl {
+        return
+    }
+    let totlen0: u64 = get16be(pkt, 2 as u64)
+    if totlen0 < ihl {
+        return
+    }
+    mut totlen: u64 = totlen0
+    if totlen > len {
+        totlen = len
+    }
+    let proto: u64 = volatile_read((pkt + (9 as u64)) as @u8) as u64
+    let srcip: u64 = get_ip(pkt, 12 as u64)
+    let body: u64 = pkt + ihl
+    let blen: u64 = totlen - ihl
+    if proto == (17 as u64) {
+        if blen < (8 as u64) {
+            return
+        }
+        let sport: u64 = get16be(body, 0 as u64)
+        let dport: u64 = get16be(body, 2 as u64)
+        let ulen0: u64 = get16be(body, 4 as u64)
+        mut ulen: u64 = ulen0
+        if ulen < (8 as u64) or ulen > blen {
+            ulen = blen
+        }
+        let plen: u64 = ulen - (8 as u64)
+        mut fd: u64 = 100 as u64
+        loop fd < (104 as u64) {
+            if sock_field(fd, 0 as u64) == (1 as u64) and sock_field(fd, 8 as u64) == (17 as u64) and sock_field(fd, 16 as u64) == dport {
+                if sock_field(fd, 40 as u64) > (0 as u64) {
+                    g_net_drops += 1
+                } else {
+                    mut ncopy: u64 = plen
+                    if ncopy > (512 as u64) {
+                        ncopy = 512 as u64
+                    }
+                    copy_bytes(sock_payload(fd), body + (8 as u64), ncopy)
+                    sock_set(fd, 40 as u64, ncopy)
+                    sock_set(fd, 48 as u64, srcip)
+                    sock_set(fd, 56 as u64, sport)
+                }
+            }
+            fd += 1
+        }
+        return
+    }
+    if proto == (1 as u64) {
+        if blen < (8 as u64) {
+            return
+        }
+        let itype: u64 = volatile_read(body as @u8) as u64
+        if itype == (8 as u64) {
+            // Echo reply: build in tx buffer (IP lands at +28).
+            let tx: u64 = net_txbuf()
+            let ib: u64 = tx + (48 as u64)
+            volatile_write(ib as @u8, 0 as u8)
+            volatile_write((ib + (1 as u64)) as @u8, 0 as u8)
+            put16be(ib, 2 as u64, 0 as u64)
+            copy_bytes(ib + (8 as u64), body + (8 as u64), blen - (8 as u64))
+            let cs: u64 = ip_checksum(ib, blen)
+            put16be(ib, 2 as u64, cs)
+            ip_send_raw(srcip, 1 as u64, ib, blen)
+            return
+        }
+        // Echo reply (or other ICMP): deliver to raw sockets.
+        mut fd2: u64 = 100 as u64
+        loop fd2 < (104 as u64) {
+            if sock_field(fd2, 0 as u64) == (1 as u64) and sock_field(fd2, 8 as u64) == (1 as u64) {
+                if sock_field(fd2, 40 as u64) > (0 as u64) {
+                    g_net_drops += 1
+                } else {
+                    mut nc: u64 = blen
+                    if nc > (512 as u64) {
+                        nc = 512 as u64
+                    }
+                    copy_bytes(sock_payload(fd2), body, nc)
+                    sock_set(fd2, 40 as u64, nc)
+                    sock_set(fd2, 48 as u64, srcip)
+                    sock_set(fd2, 56 as u64, 0 as u64)
+                }
+            }
+            fd2 += 1
+        }
+    }
+}
+
+// Build an IPv4 packet around body (caller VA, read directly) and
+// send it: loopback copy for 127/8 destinations, Ethernet via
+// arp_resolve otherwise. IP header lands at tx+28, Ethernet
+// header (when used) at tx+14 by shifting the packet down.
+act ip_send_raw(dest_ip: u64, proto: u64, body: u64, body_len: u64) -> bool {
+    let tx: u64 = net_txbuf()
+    let ip: u64 = tx + (28 as u64)
+    let totlen: u64 = (20 as u64) + body_len
+    volatile_write(ip as @u8, 0x45 as u8)
+    volatile_write((ip + (1 as u64)) as @u8, 0 as u8)
+    put16be(ip, 2 as u64, totlen)
+    put16be(ip, 4 as u64, g_ip_id & (65535 as u64))
+    g_ip_id += 1
+    put16be(ip, 6 as u64, 0 as u64)
+    volatile_write((ip + (8 as u64)) as @u8, 64 as u8)
+    volatile_write((ip + (9 as u64)) as @u8, proto as u8)
+    put16be(ip, 10 as u64, 0 as u64)
+    mut src_ip: u64 = g_our_ip
+    if (dest_ip >> (24 as u64)) == (127 as u64) {
+        src_ip = 2130706433 as u64
+    }
+    put_ip(ip, 12 as u64, src_ip)
+    put_ip(ip, 16 as u64, dest_ip)
+    copy_bytes(ip + (20 as u64), body, body_len)
+    let cs: u64 = ip_checksum(ip, 20 as u64)
+    put16be(ip, 10 as u64, cs)
+    if (dest_ip >> (24 as u64)) == (127 as u64) {
+        copy_bytes(net_rxbuf(), ip, totlen)
+        ipv4_input(net_rxbuf(), totlen)
+        return true
+    }
+    let mac: u64 = arp_resolve(dest_ip)
+    if mac == (0 as u64) {
+        return false
+    }
+    mut i: u64 = totlen
+    loop i > (0 as u64) {
+        i -= 1
+        volatile_write((tx + (14 as u64) + i) as @u8, volatile_read((ip + i) as @u8))
+    }
+    eth_write_hdr(tx, mac, 2048 as u64)
+    mut total: u64 = (14 as u64) + totlen
+    if total < (60 as u64) {
+        zero_bytes(tx + total, (60 as u64) - total)
+        total = 60 as u64
+    }
+    return nic_send(tx, total)
+}
+
+act eth_input(frame: u64, len: u64) -> void {
+    if len < (14 as u64) {
+        return
+    }
+    let etype: u64 = get16be(frame, 12 as u64)
+    if etype == (2054 as u64) {
+        arp_input(frame + (14 as u64), len - (14 as u64))
+    } else if etype == (2048 as u64) {
+        ipv4_input(frame + (14 as u64), len - (14 as u64))
+    }
+}
+
+view act net_poll() -> void {
+    if nic_present() == false {
+        return
+    }
+    mut n: u64 = nic_rx_poll(net_rxbuf(), 2048 as u64)
+    loop n > (0 as u64) {
+        eth_input(net_rxbuf(), n)
+        n = nic_rx_poll(net_rxbuf(), 2048 as u64)
+    }
+}
+
+// --- UDP ---------------------------------------------------------------------
+
+act udp_send(dest_ip: u64, sport: u64, dport: u64, payload: u64, plen: u64) -> bool {
+    let scratch: u64 = net_rxbuf()
+    let ulen: u64 = (8 as u64) + plen
+    put16be(scratch, 0 as u64, sport)
+    put16be(scratch, 2 as u64, dport)
+    put16be(scratch, 4 as u64, ulen)
+    put16be(scratch, 6 as u64, 0 as u64)
+    copy_bytes(scratch + (8 as u64), payload, plen)
+    mut src_ip: u64 = g_our_ip
+    if (dest_ip >> (24 as u64)) == (127 as u64) {
+        src_ip = 2130706433 as u64
+    }
+    mut sum: u64 = 0 as u64
+    sum = csum_add(sum, (src_ip >> (16 as u64)) & (65535 as u64))
+    sum = csum_add(sum, src_ip & (65535 as u64))
+    sum = csum_add(sum, (dest_ip >> (16 as u64)) & (65535 as u64))
+    sum = csum_add(sum, dest_ip & (65535 as u64))
+    sum = csum_add(sum, 17 as u64)
+    sum = csum_add(sum, ulen)
+    mut i: u64 = 0 as u64
+    loop i + (1 as u64) < ulen {
+        sum = csum_add(sum, get16be(scratch, i))
+        i += 2
+    }
+    if i < ulen {
+        sum = csum_add(sum, ((volatile_read((scratch + i) as @u8) as u64) << (8 as u64)))
+    }
+    sum = (sum & (65535 as u64)) + (sum >> (16 as u64))
+    mut cs: u64 = (~sum) & (65535 as u64)
+    if cs == (0 as u64) {
+        cs = 65535 as u64
+    }
+    put16be(scratch, 6 as u64, cs)
+    return ip_send_raw(dest_ip, 17 as u64, scratch, ulen)
+}
+
+// --- Socket API --------------------------------------------------------------
+
+act net_eph() -> u64 {
+    let p: u64 = g_eph_next
+    g_eph_next += 1
+    if g_eph_next > (60999 as u64) {
+        g_eph_next = 49152 as u64
+    }
+    return p
+}
+
+view act net_socket(domain: u64, typ: u64, proto: u64) -> i64 {
+    if domain != (2 as u64) {
+        return -22 as i64
+    }
+    mut want: u64 = 0 as u64
+    if typ == (2 as u64) {
+        want = 17 as u64
+    } else if typ == (3 as u64) {
+        want = 1 as u64
+    } else {
+        return -22 as i64
+    }
+    mut fd: u64 = 100 as u64
+    loop fd < (104 as u64) {
+        if sock_field(fd, 0 as u64) == (0 as u64) {
+            sock_set(fd, 0 as u64, 1 as u64)
+            sock_set(fd, 8 as u64, want)
+            sock_set(fd, 16 as u64, 0 as u64)
+            sock_set(fd, 24 as u64, 0 as u64)
+            sock_set(fd, 32 as u64, 0 as u64)
+            sock_set(fd, 40 as u64, 0 as u64)
+            return fd as i64
+        }
+        fd += 1
+    }
+    return -24 as i64
+}
+
+view act net_bind(fd: u64, ip: u64, port: u64) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    mut p: u64 = port
+    if p == (0 as u64) {
+        p = net_eph()
+    }
+    mut fd2: u64 = 100 as u64
+    loop fd2 < (104 as u64) {
+        if fd2 != fd and sock_field(fd2, 0 as u64) == (1 as u64) and sock_field(fd2, 8 as u64) == sock_field(fd, 8 as u64) and sock_field(fd2, 16 as u64) == p {
+            return -98 as i64
+        }
+        fd2 += 1
+    }
+    sock_set(fd, 16 as u64, p)
+    return 0 as i64
+}
+
+view act net_connect(fd: u64, ip: u64, port: u64) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    sock_set(fd, 24 as u64, ip)
+    sock_set(fd, 32 as u64, port)
+    if sock_field(fd, 16 as u64) == (0 as u64) {
+        sock_set(fd, 16 as u64, net_eph())
+    }
+    return 0 as i64
+}
+
+view act net_close(fd: u64) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    sock_set(fd, 0 as u64, 0 as u64)
+    sock_set(fd, 40 as u64, 0 as u64)
+    return 0 as i64
+}
+
+view act net_sendto_k(fd: u64, buf: u64, len: u64, dest_ip: u64, dest_port: u64) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    if len > (512 as u64) {
+        return -22 as i64
+    }
+    mut dip: u64 = dest_ip
+    mut dport: u64 = dest_port
+    if dip == (0 as u64) {
+        dip = sock_field(fd, 24 as u64)
+        dport = sock_field(fd, 32 as u64)
+        if dip == (0 as u64) {
+            return -89 as i64
+        }
+    }
+    let proto: u64 = sock_field(fd, 8 as u64)
+    if proto == (17 as u64) {
+        if sock_field(fd, 16 as u64) == (0 as u64) {
+            sock_set(fd, 16 as u64, net_eph())
+        }
+        if udp_send(dip, sock_field(fd, 16 as u64), dport, buf, len) {
+            return len as i64
+        }
+        return -5 as i64
+    }
+    if ip_send_raw(dip, 1 as u64, buf, len) {
+        return len as i64
+    }
+    return -5 as i64
+}
+
+view act net_send_k(fd: u64, buf: u64, len: u64) -> i64 {
+    return net_sendto_k(fd, buf, len, 0 as u64, 0 as u64)
+}
+
+view act net_recv_wait(fd: u64, nonblock: bool) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    mut guard: u64 = 0 as u64
+    loop {
+        net_poll()
+        if sock_field(fd, 40 as u64) > (0 as u64) {
+            return 0 as i64
+        }
+        if nonblock {
+            return -11 as i64
+        }
+        sched_yield()
+        guard += 1
+        if guard > (3000000 as u64) {
+            return -11 as i64
+        }
+    }
+    return -11 as i64
+}
+
+view act net_copy_out(fd: u64, dst: u64, max: u64, src_sa: u64) -> i64 {
+    if net_slot_ok(fd) == false {
+        return -9 as i64
+    }
+    let have: u64 = sock_field(fd, 40 as u64)
+    mut n: u64 = have
+    if n > max {
+        n = max
+    }
+    copy_bytes(dst, sock_payload(fd), n)
+    if src_sa != (0 as u64) {
+        volatile_write(src_sa as @u16, 2 as u16)
+        let sport: u64 = sock_field(fd, 56 as u64)
+        volatile_write((src_sa + (2 as u64)) as @u8, ((sport >> (8 as u64)) & (255 as u64)) as u8)
+        volatile_write((src_sa + (3 as u64)) as @u8, (sport & (255 as u64)) as u8)
+        put_ip(src_sa, 4 as u64, sock_field(fd, 48 as u64))
+        zero_bytes(src_sa + (8 as u64), 8 as u64)
+    }
+    sock_set(fd, 40 as u64, 0 as u64)
+    return n as i64
+}

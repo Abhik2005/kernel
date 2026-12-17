@@ -1,0 +1,2301 @@
+// cpu.vl — x86_64 CPU tables and interrupt bring-up (ROADMAP M3).
+//
+// GDT/IDT/TSS storage and IST stacks live in GAS .bss
+// (src/arch/x86_64/cpu_data.S) because Velo has no file-scope array
+// globals and rejects pointer->integer casts (M3 spikes); GAS accessor
+// acts return table bases as u64, filled here through int->ptr casts.
+// ISR entry stubs (isr.S) save registers and call isr_dispatch below
+// with a @Regs pointer in rdi (SysV first argument).
+use "../../drivers/serial.vl"
+use "../../drivers/apic.vl"
+use "../../drivers/ata.vl"
+use "../../mm/pmm.vl"
+use "../../mm/vmm.vl"
+
+// --- GAS-provided storage accessors (cpu_data.S) ----------------------------
+extern act gdt_table_base() -> u64
+extern act idt_table_base() -> u64
+extern act tss_base() -> u64
+extern act isr_stub_table_base() -> u64
+extern act ist_df_top() -> u64
+extern act ist_pf_top() -> u64
+extern act sched_table_base() -> u64
+extern act sched_cpu_current_base() -> u64
+extern act sched_cpu_next_base() -> u64
+extern act sched_cpu_switch_base() -> u64
+extern act sched_thread_cpu_base() -> u64
+extern act sched_cpu_slice_base() -> u64
+extern act sched_cpu_tick_base() -> u64
+extern act sched_cpu_faultkills_base() -> u64
+extern act sched_idle_stacks_base() -> u64
+extern act sched_stacks_base() -> u64
+extern act entry_scratch_base() -> u64
+extern act sched_idle_rsp_base() -> u64
+extern act sched_idle_hlt_base() -> u64
+extern act sched_heap_cur_base() -> u64
+extern act sched_mmap_cur_base() -> u64
+extern act sched_exit_codes_base() -> u64
+extern act sched_sig_pending_base() -> u64
+extern act sched_sig_blocked_base() -> u64
+extern act sched_sig_handlers_base() -> u64
+extern act sched_sig_flags_base() -> u64
+extern act sched_sig_restorers_base() -> u64
+extern act sched_sig_sa_masks_base() -> u64
+extern act sched_sig_stop_base() -> u64
+extern act sched_exit_stat_base() -> u64
+extern act sched_wd_activity_base() -> u64
+extern act sched_wd_reported_base() -> u64
+extern act sched_prio_base() -> u64
+extern act sched_parent_base() -> u64
+extern act fd_redir_base() -> u64
+extern act pipe_ctrl_base() -> u64
+extern act ist_df_top2() -> u64
+extern act ist_pf_top2() -> u64
+extern act ist_df_top3() -> u64
+extern act ist_pf_top3() -> u64
+extern act sched_enabled_ptr() -> u64
+extern act tss1_base() -> u64
+extern act ist_df_top1() -> u64
+extern act ist_pf_top1() -> u64
+extern act boot_stack_top() -> u64
+
+// --- Hardware structures (packed layouts are load-bearing) ------------------
+
+data DescPtr #packed {
+    limit: u16
+    base: u64
+}
+
+data GdtEntry #packed {
+    // Exactly 8 bytes: flags_limit's low byte is the flags/limit[19:16]
+    // byte (offset 6), its high byte is base[31:24] (offset 7). A
+    // separate base_hi field would make entries 9 bytes (M3 bug).
+    limit_lo: u16
+    base_lo: u16
+    base_mid: u8
+    access: u8
+    flags_limit: u16
+}
+
+data IdtEntry #packed {
+    offset_lo: u16
+    selector: u16
+    ist: u8
+    type_attr: u8
+    offset_mid: u16
+    offset_hi: u32
+    reserved: u32
+}
+
+// Stack image built by isr.S isr_common, lowest address (rsp) first:
+// pushed r15..rax (reverse push order), then vector, error, and the
+// CPU iret frame (rip, cs, rflags, rsp, ss).
+data Regs #packed {
+    r15: u64
+    r14: u64
+    r13: u64
+    r12: u64
+    r11: u64
+    r10: u64
+    r9: u64
+    r8: u64
+    rbp: u64
+    rdi: u64
+    rsi: u64
+    rdx: u64
+    rcx: u64
+    rbx: u64
+    rax: u64
+    vector: u64
+    err: u64
+    rip: u64
+    cs: u64
+    rflags: u64
+    rsp: u64
+    ss: u64
+}
+
+// Signal delivery frame written on the USER stack (T40): saved
+// general registers + user rsp/rip/rflags + the blocked mask and
+// signo at delivery time. Layout (low->high): SigFrame (160 B),
+// then one qword holding the restorer address; the handler is
+// entered with rsp pointing at the restorer qword (its return
+// address), so `ret` lands in the user restorer, which issues
+// syscall 16 (sigreturn) with rsp = frame+168.
+data SigFrame #packed {
+    rax: u64
+    rbx: u64
+    rcx: u64
+    rdx: u64
+    rsi: u64
+    rdi: u64
+    rbp: u64
+    r8: u64
+    r9: u64
+    r10: u64
+    r11: u64
+    r12: u64
+    r13: u64
+    r14: u64
+    r15: u64
+    rsp: u64
+    rip: u64
+    rflags: u64
+    blocked: u64
+    signo: u64
+}
+
+data Tss #packed {
+    reserved0: u32
+    rsp0: u64
+    rsp1: u64
+    rsp2: u64
+    reserved1: u64
+    ist1: u64
+    ist2: u64
+    ist3: u64
+    ist4: u64
+    ist5: u64
+    ist6: u64
+    ist7: u64
+    reserved2: u64
+    reserved3: u16
+    iopb: u16
+}
+
+mut g_sched_enabled: bool = false
+mut g_sched_quantum: u64 = 50 as u64
+mut g_thread_count: u64 = 0 as u64
+mut g_sched_lock: u64 = 0 as u64
+
+// --- Low-level CPU ops -------------------------------------------------------
+
+act load_gdt(gdtr: @DescPtr) -> void {
+    asm("lgdt (%0)" : : "r"(gdtr) : "memory")
+}
+
+act load_idt(idtr: @DescPtr) -> void {
+    asm("lidt (%0)" : : "r"(idtr) : "memory")
+}
+
+act read_cr2() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr2, %0" : "=r"(v))
+    return v
+}
+
+act io_wait() -> void {
+    outb(0x80 as u16, 0 as u8)
+}
+
+// --- GDT/IDT fill ------------------------------------------------------------
+
+act gdt_set(idx: i32, access: u8, flags: u16) -> void {
+    let gdt: @GdtEntry = gdt_table_base() as @GdtEntry
+    gdt[idx].limit_lo = 0 as u16
+    gdt[idx].base_lo = 0 as u16
+    gdt[idx].base_mid = 0 as u8
+    gdt[idx].access = access
+    gdt[idx].flags_limit = flags
+}
+
+act gdt_write_tss_desc(addr: u64, base: u64) -> void {
+    let e: @GdtEntry = addr as @GdtEntry
+    // Low entry: limit = sizeof(Tss)-1 = 103, access 0x89 (available TSS)
+    e[0].limit_lo = 103 as u16
+    e[0].base_lo = (base & (0xFFFF as u64)) as u16
+    e[0].base_mid = ((base >> (16 as u64)) & (0xFF as u64)) as u8
+    e[0].access = 0x89 as u8
+    e[0].flags_limit = (((base >> (24 as u64)) & (0xFF as u64)) as u16) << 8
+    // High entry (64-bit TSS second quadword): bytes 0-1 = base[47:32],
+    // byte 2 = base[55:48], byte 3 = base[63:56], bytes 4-7 reserved.
+    e[1].limit_lo = ((base >> (32 as u64)) & (0xFFFF as u64)) as u16
+    e[1].base_lo = (((base >> (48 as u64)) & (0xFF as u64)) as u16) | ((((base >> (56 as u64)) & (0xFF as u64)) as u16) << 8)
+    e[1].base_mid = 0 as u8
+    e[1].access = 0 as u8
+    e[1].flags_limit = 0 as u16
+}
+
+act gdt_set_tss(idx: i32, base: u64) -> void {
+    gdt_write_tss_desc(gdt_table_base() + (idx as u64) * (8 as u64), base)
+}
+
+// Build per-CPU GDT copies 1..3 from the copy-0 template (T24):
+// every TSS descriptor in copy c is patched to TSS struct c, so
+// any ltr inside copy c loads the right per-CPU TSS and the TSS
+// busy bit never aliases across CPUs.
+act gdt_build_copies() -> void {
+    let base0: u64 = gdt_table_base()
+    mut c: u64 = 1 as u64
+    loop c < (4 as u64) {
+        let dst: u64 = base0 + c * (104 as u64)
+        mut i: u64 = 0 as u64
+        loop i < (13 as u64) {
+            volatile_write((dst + i * (8 as u64)) as @u64, volatile_read((base0 + i * (8 as u64)) as @u64))
+            i += 1
+        }
+        mut d: u64 = 0 as u64
+        loop d < (4 as u64) {
+            gdt_write_tss_desc(dst + ((5 as u64) + d * (2 as u64)) * (8 as u64), tss_base() + c * (104 as u64))
+            d += 1
+        }
+        c += 1
+    }
+}
+
+// Per-CPU IDT copy base (T64): copy c at idt_table + c*4096.
+view act idt_copy_base(cpu: u64) -> u64 {
+    return idt_table_base() + cpu * (4096 as u64)
+}
+
+act idt_set(idx: i32, handler: u64, ist: u8) -> void {
+    let idt: @IdtEntry = idt_table_base() as @IdtEntry
+    idt[idx].offset_lo = (handler & (0xFFFF as u64)) as u16
+    idt[idx].selector = 0x08 as u16
+    idt[idx].ist = ist
+    idt[idx].type_attr = 0x8E as u8
+    idt[idx].offset_mid = ((handler >> (16 as u64)) & (0xFFFF as u64)) as u16
+    idt[idx].offset_hi = ((handler >> (32 as u64)) & (0xFFFFFFFF as u64)) as u32
+    idt[idx].reserved = 0 as u32
+}
+
+act stub_addr(idx: i32) -> u64 {
+    let tbl: @u64 = isr_stub_table_base() as @u64
+    return volatile_read(tbl + idx)
+}
+
+// --- PIC / PIT / keyboard ----------------------------------------------------
+
+act pic_remap() -> void {
+    outb(0x20 as u16, 0x11 as u8)
+    io_wait()
+    outb(0xA0 as u16, 0x11 as u8)
+    io_wait()
+    outb(0x21 as u16, 32 as u8)
+    io_wait()
+    outb(0xA1 as u16, 40 as u8)
+    io_wait()
+    outb(0x23 as u16, 4 as u8)
+    io_wait()
+    outb(0x25 as u16, 2 as u8)
+    io_wait()
+    outb(0x21 as u16, 1 as u8)
+    io_wait()
+    outb(0xA1 as u16, 1 as u8)
+    io_wait()
+    outb(0x21 as u16, 0xFF as u8)
+    outb(0xA1 as u16, 0xFF as u8)
+}
+
+act pic_eoi(vector: u64) -> void {
+    if vector >= (40 as u64) {
+        outb(0xA0 as u16, 0x20 as u8)
+    }
+    outb(0x20 as u16, 0x20 as u8)
+}
+
+// EOI routing (M6): LAPIC EOI when apic_enable() succeeded, else PIC.
+act irq_eoi(vector: u64) -> void {
+    if apic_active() {
+        lapic_eoi()
+    } else {
+        pic_eoi(vector)
+    }
+}
+
+act pit_init() -> void {
+    // Channel 0, square-wave mode, divisor 11931 (~100 Hz from 1193182 Hz).
+    outb(0x43 as u16, 0x36 as u8)
+    outb(0x40 as u16, 0x9B as u8)
+    outb(0x40 as u16, 0x2E as u8)
+}
+
+// Keyboard state (T44/gap 10.2): modifier tracking for the
+// translated set-1 stream from the 8042 (make/break, E0 prefix).
+mut g_kbd_shift: u64 = 0 as u64
+mut g_kbd_caps: u64 = 0 as u64
+mut g_kbd_ctrl: u64 = 0 as u64
+mut g_kbd_alt: u64 = 0 as u64
+mut g_kbd_ext: u64 = 0 as u64
+mut g_kbd_ctrl_ok: u64 = 0 as u64
+mut g_kbd_iface_ok: u64 = 0 as u64
+mut g_kbd_enable_ok: u64 = 0 as u64
+
+view act kbd_ctrl_test_ok() -> bool {
+    return g_kbd_ctrl_ok != (0 as u64)
+}
+
+view act kbd_iface_test_ok() -> bool {
+    return g_kbd_iface_ok != (0 as u64)
+}
+
+view act kbd_enable_ack_ok() -> bool {
+    return g_kbd_enable_ok != (0 as u64)
+}
+
+act kbd_wait_write() -> void {
+    mut guard: u64 = 0 as u64
+    loop guard < (100000 as u64) and (inb(0x64 as u16) & (2 as u8)) != (0 as u8) {
+        guard += 1
+    }
+}
+
+act kbd_wait_read() -> u8 {
+    mut guard: u64 = 0 as u64
+    loop guard < (100000 as u64) and (inb(0x64 as u16) & (1 as u8)) == (0 as u8) {
+        guard += 1
+    }
+    if guard >= (100000 as u64) {
+        return 0xFF as u8
+    }
+    return inb(0x60 as u16)
+}
+
+act kbd_flag(v: bool) -> u64 {
+    if v {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+// 8042 + keyboard bring-up (T44): controller self-test (0xAA ->
+// 0x55), enable first port (0xAE), interface test (0xAB -> 0x00),
+// config read-modify-write (IRQ1 + translation on), drain stale
+// output, keyboard enable command (0xF4 -> ACK 0xFA). All steps
+// are timeout-guarded; results are logged and viewable.
+act keyboard_init() -> void {
+    kbd_wait_write()
+    outb(0x64 as u16, 0xAA as u8)
+    let tres: u8 = kbd_wait_read()
+    g_kbd_ctrl_ok = kbd_flag(tres == (0x55 as u8))
+    kbd_wait_write()
+    outb(0x64 as u16, 0xAE as u8)
+    kbd_wait_write()
+    outb(0x64 as u16, 0xAB as u8)
+    let ires: u8 = kbd_wait_read()
+    g_kbd_iface_ok = kbd_flag(ires == (0 as u8))
+    kbd_wait_write()
+    outb(0x64 as u16, 0x20 as u8)
+    let cfg: u8 = kbd_wait_read()
+    kbd_wait_write()
+    outb(0x64 as u16, 0x60 as u8)
+    io_wait()
+    kbd_wait_write()
+    outb(0x60 as u16, cfg | (0x41 as u8))
+    mut guard: u64 = 0 as u64
+    loop guard < (1000 as u64) and (inb(0x64 as u16) & (1 as u8)) != (0 as u8) {
+        inb(0x60 as u16)
+        guard += 1
+    }
+    kbd_wait_write()
+    outb(0x60 as u16, 0xF4 as u8)
+    let ack: u8 = kbd_wait_read()
+    g_kbd_enable_ok = kbd_flag(ack == (0xFA as u8))
+    klog_dec("[kbd] controller test ok=", g_kbd_ctrl_ok)
+    klog_dec("[kbd] iface test ok=", g_kbd_iface_ok)
+    klog_dec("[kbd] enable ack ok=", g_kbd_enable_ok)
+}
+
+act scancode_to_char(code: u8) -> u8 {
+    if code == (0x10 as u8) { return 'q' as u8 }
+    if code == (0x11 as u8) { return 'w' as u8 }
+    if code == (0x12 as u8) { return 'e' as u8 }
+    if code == (0x13 as u8) { return 'r' as u8 }
+    if code == (0x14 as u8) { return 't' as u8 }
+    if code == (0x15 as u8) { return 'y' as u8 }
+    if code == (0x16 as u8) { return 'u' as u8 }
+    if code == (0x17 as u8) { return 'i' as u8 }
+    if code == (0x18 as u8) { return 'o' as u8 }
+    if code == (0x19 as u8) { return 'p' as u8 }
+    if code == (0x1E as u8) { return 'a' as u8 }
+    if code == (0x1F as u8) { return 's' as u8 }
+    if code == (0x20 as u8) { return 'd' as u8 }
+    if code == (0x21 as u8) { return 'f' as u8 }
+    if code == (0x22 as u8) { return 'g' as u8 }
+    if code == (0x23 as u8) { return 'h' as u8 }
+    if code == (0x24 as u8) { return 'j' as u8 }
+    if code == (0x25 as u8) { return 'k' as u8 }
+    if code == (0x26 as u8) { return 'l' as u8 }
+    if code == (0x2C as u8) { return 'z' as u8 }
+    if code == (0x2D as u8) { return 'x' as u8 }
+    if code == (0x2E as u8) { return 'c' as u8 }
+    if code == (0x2F as u8) { return 'v' as u8 }
+    if code == (0x30 as u8) { return 'b' as u8 }
+    if code == (0x31 as u8) { return 'n' as u8 }
+    if code == (0x32 as u8) { return 'm' as u8 }
+    if code >= (0x02 as u8) and code <= (0x0B as u8) { return ((48 as u8) + (code - (0x02 as u8))) }
+    if code == (0x39 as u8) { return ' ' as u8 }
+    if code == (0x1C as u8) { return 13 as u8 }
+    if code == (0x0C as u8) { return '-' as u8 }
+    if code == (0x0D as u8) { return '=' as u8 }
+    if code == (0x1A as u8) { return '[' as u8 }
+    if code == (0x1B as u8) { return ']' as u8 }
+    if code == (0x27 as u8) { return ';' as u8 }
+    if code == (0x28 as u8) { return (39 as u8) }
+    if code == (0x29 as u8) { return '`' as u8 }
+    if code == (0x2B as u8) { return '\\' as u8 }
+    if code == (0x33 as u8) { return ',' as u8 }
+    if code == (0x34 as u8) { return '.' as u8 }
+    if code == (0x35 as u8) { return '/' as u8 }
+    return 0 as u8
+}
+
+act scancode_to_shifted(code: u8) -> u8 {
+    if code == (0x02 as u8) { return '!' as u8 }
+    if code == (0x03 as u8) { return '@' as u8 }
+    if code == (0x04 as u8) { return '#' as u8 }
+    if code == (0x05 as u8) { return '$' as u8 }
+    if code == (0x06 as u8) { return '%' as u8 }
+    if code == (0x07 as u8) { return '^' as u8 }
+    if code == (0x08 as u8) { return '&' as u8 }
+    if code == (0x09 as u8) { return '*' as u8 }
+    if code == (0x0A as u8) { return '(' as u8 }
+    if code == (0x0B as u8) { return ')' as u8 }
+    if code == (0x0C as u8) { return '_' as u8 }
+    if code == (0x0D as u8) { return '+' as u8 }
+    if code == (0x1A as u8) { return '{' as u8 }
+    if code == (0x1B as u8) { return '}' as u8 }
+    if code == (0x27 as u8) { return ':' as u8 }
+    if code == (0x28 as u8) { return '"' as u8 }
+    if code == (0x29 as u8) { return '~' as u8 }
+    if code == (0x2B as u8) { return '|' as u8 }
+    if code == (0x33 as u8) { return '<' as u8 }
+    if code == (0x34 as u8) { return '>' as u8 }
+    if code == (0x35 as u8) { return '?' as u8 }
+    return 0 as u8
+}
+
+// Character for a make code under current modifier state:
+// letters upper-case iff shift XOR caps; digits/punct take
+// their shifted glyph under shift. 0 = unmapped.
+act kbd_char_for(code: u8) -> u8 {
+    let base: u8 = scancode_to_char(code)
+    if base == (0 as u8) {
+        return 0 as u8
+    }
+    let is_letter: bool = base >= ('a' as u8) and base <= ('z' as u8)
+    if is_letter {
+        let upper: bool = (g_kbd_shift == (1 as u64)) != (g_kbd_caps == (1 as u64))
+        if upper {
+            return base - (32 as u8)
+        }
+        return base
+    }
+    if g_kbd_shift != (0 as u64) {
+        let sh: u8 = scancode_to_shifted(code)
+        if sh != (0 as u8) {
+            return sh
+        }
+    }
+    return base
+}
+
+// Per-thread scheduler slot pointer (8 entries x 64 B in
+// sched.S sched_table): +0 saved rsp, +1 stack top, +2 state,
+// +3 wake tick, +4 stack base, +5 cr3, +6 wait_next, +7 errno.
+view act sched_slot(idx: u64) -> @u64 {
+    return (sched_table_base() + idx * (64 as u64)) as @u64
+}
+
+act sched_slice_ptr(cpu: u64) -> @u64 {
+    return (sched_cpu_slice_base() + cpu * (8 as u64)) as @u64
+}
+
+// SMAP-gated user-access toggles (T54-plan): stac/clac are #UD
+// on CPUs without SMAP (e.g. qemu64), so every site goes
+// through these CR4-bit-21 (SMAP) checks instead.
+act read_cr4() -> u64 {
+    mut v: u64 = 0 as u64
+    asm("mov %%cr4, %0" : "=r"(v) : : "memory")
+    return v
+}
+
+view act smap_on() -> void {
+    if (read_cr4() & (2097152 as u64)) != (0 as u64) {
+        asm("stac" ::: "memory")
+    }
+}
+
+view act smap_off() -> void {
+    if (read_cr4() & (2097152 as u64)) != (0 as u64) {
+        asm("clac" ::: "memory")
+    }
+}
+
+view act sched_tick0() -> u64 {
+    return volatile_read(sched_tick_ptr(0 as u64))
+}
+
+view act sched_tick_ptr(cpu: u64) -> @u64 {
+    return (sched_cpu_tick_base() + cpu * (8 as u64)) as @u64
+}
+
+act sched_pick_at(cur: u64, cpu: u64, minprio: u64) -> i64 {
+    mut step: u64 = 1 as u64
+    loop step <= (8 as u64) {
+        let cand: u64 = (cur + step) % (8 as u64)
+        let owner: u64 = volatile_read((sched_thread_cpu_base() + cand * (8 as u64)) as @u64)
+        let state: u64 = volatile_read(sched_slot(cand) + 2)
+        let prio: u64 = volatile_read((sched_prio_base() + cand * (8 as u64)) as @u64)
+        if owner == cpu and state == (1 as u64) and prio >= minprio {
+            return cand as i64
+        }
+        step += 1
+    }
+    return -1 as i64
+}
+
+// Strict-priority pick (T65): highest priority class with a
+// runnable thread on this CPU wins; round-robin within a class.
+act sched_pick_next(cur: u64, cpu: u64) -> i64 {
+    let p2: i64 = sched_pick_at(cur, cpu, 2 as u64)
+    if p2 >= (0 as i64) {
+        return p2
+    }
+    let p1: i64 = sched_pick_at(cur, cpu, 1 as u64)
+    if p1 >= (0 as i64) {
+        return p1
+    }
+    return sched_pick_at(cur, cpu, 0 as u64)
+}
+
+view act sched_priority(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_prio_base() + idx * (8 as u64)) as @u64)
+}
+
+view act sched_set_priority(idx: u64, prio: u64) -> bool {
+    if idx >= (8 as u64) or prio > (2 as u64) {
+        return false
+    }
+    if volatile_read(sched_slot(idx) + 2) == (0 as u64) {
+        return false
+    }
+    volatile_write((sched_prio_base() + idx * (8 as u64)) as @u64, prio)
+    return true
+}
+
+// Write TSS.RSP0 for the incoming context on this CPU (T24
+// unification: every switch path — quantum, blocked, fault-kill,
+// manual switch_to — goes through here so ring3->0 transitions
+// always land on the incoming thread's kernel stack).
+act sched_write_rsp0(cpu: u64, next: u64) -> void {
+    if next == (9999 as u64) {
+        volatile_write((tss_base() + cpu * (104 as u64) + (4 as u64)) as @u64, sched_idle_stacks_base() + (cpu + (1 as u64)) * (16384 as u64))
+    } else {
+        volatile_write((tss_base() + cpu * (104 as u64) + (4 as u64)) as @u64, volatile_read(sched_slot(next) + 1))
+    }
+}
+
+act sched_request_switch(next: u64, cpu: u64) -> void {
+    volatile_write(sched_slice_ptr(cpu), 0 as u64)
+    volatile_write((sched_cpu_next_base() + cpu * (8 as u64)) as @u64, next)
+    volatile_write((sched_cpu_switch_base() + cpu * (8 as u64)) as @u64, 1 as u64)
+    sched_write_rsp0(cpu, next)
+}
+
+// User-pointer validation for syscall handlers (T6/gap 8.1): valid
+// user VAs live in [0x20000000, 0x80000000) — segments at
+// 0x20000000 plus the randomized stack window [0x40000000,
+// 0x80000000) (T28); kernel image/heap < 0x20000000 (RAM top
+// 128 MiB < window base), MMIO >= 0xFEC00000, kernel high half
+// above — none fall inside the window.
+view act user_range_ok(ptr: u64, len: u64) -> bool {
+    if len == (0 as u64) {
+        return true
+    }
+    if ptr < (0x20000000 as u64) {
+        return false
+    }
+    let end: u64 = ptr + len
+    if end < ptr {
+        return false
+    }
+    return end <= (0x80000000 as u64)
+}
+
+view act sched_tss_set_rsp0(cpu: u64, top: u64) -> void {
+    volatile_write((tss_base() + cpu * (104 as u64) + (4 as u64)) as @u64, top)
+}
+
+// --- Kernel stack sentinels (T51, gap 11.3) ----------------------------------
+// Bottom word of every 16 KiB kernel stack (boot, per-thread,
+// per-CPU idle) holds a magic value written at setup; the timer
+// path verifies the CURRENT stack each tick and panics on
+// mismatch (deep overflow). User stacks are NX + guard page
+// already (T5/T28); kernel image pages stay executable under
+// the 2 MiB identity mapping (documented residual).
+
+act stk_magic() -> u64 {
+    return ((0xC001D00D as u64) << (32 as u64)) | (0x5EEDCAFE as u64)
+}
+
+view act sched_stack_bottom(idx: u64) -> u64 {
+    if idx == (0 as u64) {
+        return boot_stack_top() - (16384 as u64)
+    }
+    if idx >= (1 as u64) and idx <= (7 as u64) {
+        // Derive from the thread's actual stack top: sched_create
+        // uses dynamic PMM stacks, static threads the .bss array.
+        let top: u64 = volatile_read(sched_slot(idx) + 1)
+        if top == (0 as u64) {
+            return 0 as u64
+        }
+        return top - (16384 as u64)
+    }
+    return 0 as u64
+}
+
+act sched_check_stacks(cpu: u64) -> void {
+    let cur: u64 = volatile_read((sched_cpu_current_base() + cpu * (8 as u64)) as @u64)
+    mut bottom: u64 = 0 as u64
+    mut who: u64 = cur
+    if cur == (9999 as u64) {
+        bottom = sched_idle_stacks_base() + cpu * (16384 as u64)
+        who = (9000 as u64) + cpu
+    } else if cur < (8 as u64) {
+        bottom = sched_stack_bottom(cur)
+    } else {
+        return
+    }
+    if bottom != (0 as u64) and volatile_read(bottom as @u64) != stk_magic() {
+        serial_write("[stack] kernel stack overflow thread=")
+        klog_dec("", who)
+        serial_write("[stack] halted\r\n")
+        asm("cli")
+        loop {
+            asm("hlt")
+        }
+    }
+}
+
+// --- Soft-lockup watchdog (T52, gap 11.4) ------------------------------------
+// Activity = any runnable thread exists (checked per tick) or a
+// syscall enters. If 5 s (500 ticks) pass with no activity while
+// threads sit runnable-starved, overdue-sleeping, or wait-blocked
+// on queues nobody can post (deadlock), dump thread states once
+// per episode. Evaluated on CPU 0's timer in the idle path.
+
+view act wd_kick() -> void {
+    volatile_write(sched_wd_activity_base() as @u64, volatile_read(sched_tick_ptr(0 as u64)))
+}
+
+act wd_check(cpu: u64) -> void {
+    if cpu != (0 as u64) {
+        return
+    }
+    if volatile_read(sched_wd_reported_base() as @u64) != (0 as u64) {
+        return
+    }
+    let now: u64 = volatile_read(sched_tick_ptr(0 as u64))
+    let last: u64 = volatile_read(sched_wd_activity_base() as @u64)
+    if now < last or now - last <= (500 as u64) {
+        return
+    }
+    mut suspect: bool = false
+    mut i: u64 = 0 as u64
+    loop i < (8 as u64) {
+        let slot: @u64 = sched_slot(i)
+        let st: u64 = volatile_read(slot + 2)
+        if st == (1 as u64) or st == (4 as u64) {
+            suspect = true
+        }
+        if st == (2 as u64) and now >= volatile_read(slot + 3) {
+            suspect = true
+        }
+        i += 1
+    }
+    if suspect == false {
+        return
+    }
+    volatile_write(sched_wd_reported_base() as @u64, 1 as u64)
+    serial_write("[watchdog] soft lockup suspected\r\n")
+    klog_dec("[watchdog] last activity tick=", last)
+    klog_dec("[watchdog] now tick=", now)
+    mut j: u64 = 0 as u64
+    loop j < (8 as u64) {
+        let st2: u64 = volatile_read(sched_slot(j) + 2)
+        if st2 != (0 as u64) {
+            klog_dec("[watchdog] thread=", j)
+            klog_dec("[watchdog]  state=", st2)
+        }
+        j += 1
+    }
+}
+
+act sched_on_timer() -> void {
+    if g_sched_enabled == false {
+        return
+    }
+    let cpu: u64 = lapic_id()
+    if volatile_read((sched_cpu_switch_base() + cpu * (8 as u64)) as @u64) != (0 as u64) {
+        return
+    }
+    sched_check_stacks(cpu)
+    // Wake sleepers owned by THIS cpu whose deadline has passed
+    // (deadlines are in this CPU's tick units - threads are pinned).
+    let tick: u64 = volatile_read(sched_tick_ptr(cpu))
+    mut i: u64 = 0 as u64
+    mut any_runnable: bool = false
+    loop i < (8 as u64) {
+        let owner: u64 = volatile_read((sched_thread_cpu_base() + i * (8 as u64)) as @u64)
+        let slot: @u64 = sched_slot(i)
+        if volatile_read(slot + 2) == (1 as u64) {
+            any_runnable = true
+        }
+        if owner == cpu {
+            if volatile_read(slot + 2) == (2 as u64) and tick >= volatile_read(slot + 3) {
+                volatile_write(slot + 2, 1 as u64)
+                any_runnable = true
+            }
+        }
+        i += 1
+    }
+    if any_runnable {
+        wd_kick()
+        volatile_write(sched_wd_reported_base() as @u64, 0 as u64)
+    } else {
+        wd_check(cpu)
+    }
+    let cur: u64 = volatile_read((sched_cpu_current_base() + cpu * (8 as u64)) as @u64)
+    if cur == (9999 as u64) {
+        // Idle fallback (T21): leave idle only for a runnable thread.
+        let nxt_idle: i64 = sched_pick_next(cur, cpu)
+        if nxt_idle >= (0 as i64) {
+            sched_request_switch(nxt_idle as u64, cpu)
+        }
+        return
+    }
+    if cur >= (8 as u64) {
+        return
+    }
+    let cur_state: u64 = volatile_read(sched_slot(cur) + 2)
+    if cur_state == (2 as u64) or cur_state == (4 as u64) or cur_state == (5 as u64) or cur_state == (3 as u64) {
+        let nxt: i64 = sched_pick_next(cur, cpu)
+        if nxt >= (0 as i64) {
+            sched_request_switch(nxt as u64, cpu)
+        } else {
+            sched_request_switch(9999 as u64, cpu)
+        }
+        return
+    }
+    let slice_ptr: @u64 = sched_slice_ptr(cpu)
+    let slice: u64 = volatile_read(slice_ptr) + (1 as u64)
+    volatile_write(slice_ptr, slice)
+    if slice < g_sched_quantum {
+        return
+    }
+    let nxt2: i64 = sched_pick_next(cur, cpu)
+    if nxt2 >= (0 as i64) {
+        sched_request_switch(nxt2 as u64, cpu)
+    } else if cur_state == (3 as u64) {
+        // Zombie current with nothing runnable: park in idle.
+        sched_request_switch(9999 as u64, cpu)
+    }
+}
+
+// Block the calling thread for at least `ticks` timer ticks. Forces
+// a reschedule decision synchronously via software interrupt 0x20
+// (the timer vector): dispatch sees this thread BLOCKED and switches
+// away; sched_sleep returns when the thread is later resumed.
+// With the idle fallback (T21), if nothing else is runnable the
+// CPU idles until the deadline instead of resuming early.
+view act sched_sleep(ticks: u64) -> void {
+    if g_sched_enabled == false {
+        return
+    }
+    let cpu: u64 = lapic_id()
+    let cur: u64 = volatile_read((sched_cpu_current_base() + cpu * (8 as u64)) as @u64)
+    if cur >= (8 as u64) {
+        return
+    }
+    let slot: @u64 = sched_slot(cur)
+    // Ordered pair under cli (T9): wake deadline first, then state=2,
+    // so a timer wake-scan can never see BLOCKED with a stale wake.
+    mut sflags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(sflags))
+    asm("cli" ::: "memory")
+    volatile_write(slot + 3, volatile_read(sched_tick_ptr(cpu)) + ticks)
+    volatile_write(slot + 2, 2 as u64)
+    asm("push %0; popfq" : : "r"(sflags) : "memory")
+    asm("int $0x20")
+}
+
+// Cooperative yield: expire the current quantum immediately.
+view act sched_yield() -> void {
+    if g_sched_enabled == false {
+        return
+    }
+    volatile_write(sched_slice_ptr(lapic_id()), g_sched_quantum)
+    asm("int $0x20")
+}
+
+act sched_idle_loop() -> void {
+    let cpu: u64 = lapic_id()
+    loop {
+        let hp: @u64 = (sched_idle_hlt_base() + cpu * (8 as u64)) as @u64
+        volatile_write(hp, volatile_read(hp) + (1 as u64))
+        asm("hlt")
+    }
+}
+
+view act sched_idle_hlt_count(cpu: u64) -> u64 {
+    if cpu >= (4 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_idle_hlt_base() + cpu * (8 as u64)) as @u64)
+}
+
+// Fabricate the per-CPU idle frames (T21): idle contexts live
+// outside sched_table; sched_cpu_current/next == 9999 selects
+// sched_idle_rsp[cpu] in the GAS swap (isr.S).
+act sched_idle_init() -> void {
+    let il: act() -> void = sched_idle_loop
+    mut cpu: u64 = 0 as u64
+    loop cpu < (4 as u64) {
+        let top: u64 = sched_idle_stacks_base() + (cpu + (1 as u64)) * (16384 as u64)
+        volatile_write((top - (16384 as u64)) as @u64, stk_magic())
+        let frame_addr: u64 = top - (176 as u64)
+        let fp: @u64 = frame_addr as @u64
+        mut i: i32 = 0
+        loop i < 22 {
+            volatile_write(fp + i, 0 as u64)
+            i += 1
+        }
+        let frame: @Regs = frame_addr as @Regs
+        frame.rip = il as u64
+        frame.cs = 0x08 as u64
+        frame.rflags = 0x202 as u64
+        frame.rsp = top - (8 as u64)
+        frame.ss = 0x10 as u64
+        volatile_write((sched_idle_rsp_base() + cpu * (8 as u64)) as @u64, frame_addr)
+        cpu += 1
+    }
+}
+
+view act sched_init(nthreads: u64) -> void {
+    volatile_write(sched_prio_base() as @u64, 1 as u64)
+    g_thread_count = nthreads
+    g_sched_enabled = true
+    volatile_write(sched_enabled_ptr() as @u8, 1 as u8)
+    g_sched_quantum = 50 as u64
+    let sentinel: u64 = 9999 as u64 // idle sentinel (T21): unowned CPUs start in idle
+    mut cpu: u64 = 0 as u64
+    loop cpu < (4 as u64) {
+        volatile_write((sched_cpu_current_base() + cpu * (8 as u64)) as @u64, sentinel)
+        volatile_write((sched_cpu_next_base() + cpu * (8 as u64)) as @u64, 0 as u64)
+        volatile_write((sched_cpu_switch_base() + cpu * (8 as u64)) as @u64, 0 as u64)
+        volatile_write(sched_slice_ptr(cpu), 0 as u64)
+        volatile_write(sched_tick_ptr(cpu), 0 as u64)
+        cpu += 1
+    }
+    mut idx: u64 = 0 as u64
+    loop idx < nthreads {
+        let owner: u64 = volatile_read((sched_thread_cpu_base() + idx * (8 as u64)) as @u64)
+        let cur_slot: @u64 = (sched_cpu_current_base() + owner * (8 as u64)) as @u64
+        if volatile_read(cur_slot) == sentinel {
+            volatile_write(cur_slot, idx)
+        }
+        idx += 1
+    }
+    volatile_write(sched_slot(0 as u64) + 2, 1 as u64)
+    volatile_write(sched_slot(0 as u64) + 3, 0 as u64)
+    volatile_write(sched_slot(0 as u64) + 5, vmm_current_cr3())
+    sched_idle_init()
+    klog_dec("[sched] preemptive round-robin on, threads=", nthreads)
+}
+
+view act sched_set_cpu_current(cpu: u64, idx: u64) -> void {
+    volatile_write((sched_cpu_current_base() + cpu * (8 as u64)) as @u64, idx)
+}
+
+// Force a switch to thread idx on this CPU via software timer int.
+view act sched_switch_to(idx: u64) -> void {
+    if g_sched_enabled == false {
+        return
+    }
+    let cpu: u64 = lapic_id()
+    volatile_write((sched_cpu_next_base() + cpu * (8 as u64)) as @u64, idx)
+    volatile_write((sched_cpu_switch_base() + cpu * (8 as u64)) as @u64, 1 as u64)
+    sched_write_rsp0(cpu, idx)
+    asm("int $0x20")
+}
+
+// Write the unified-GDT slots in a copied AP blob at tramp_base
+// (offsets must match ap_blob.S: ap_gdt_base_slot +0x238,
+// ap_gdt_limit_slot +0x240). BSP calls this per AP before SIPI so
+// the blob can lgdt its per-CPU GDT copy in long mode (T24).
+view act sched_ap_gdt_slot(tramp: u64, apidx: u64) -> void {
+    volatile_write((tramp + (0x238 as u64)) as @u64, gdt_table_base() + apidx * (104 as u64))
+    volatile_write((tramp + (0x240 as u64)) as @u64, 103 as u64)
+    volatile_write((tramp + (0x258 as u64)) as @u64, entry_scratch_base() + apidx * (64 as u64))
+}
+
+view act sched_current_thread() -> u64 {
+    let cpu: u64 = lapic_id()
+    return volatile_read((sched_cpu_current_base() + cpu * (8 as u64)) as @u64)
+}
+
+view act sched_fault_kills() -> u64 {
+    let base: @u64 = sched_cpu_faultkills_base() as @u64
+    mut total: u64 = 0 as u64
+    mut c: u64 = 0 as u64
+    loop c < (4 as u64) {
+        total += volatile_read(base + (c as i32))
+        c += 1
+    }
+    return total
+}
+
+// Mark the current thread finished (state 3): pick-next skips it.
+// Caller (syscall exit path) forces the switch with int $0x20.
+// Posts SIGCHLD (17) to the parent slot when one is recorded
+// (T54-fork; spawn/launcher set it via sched_set_parent).
+view act sched_mark_current_done() -> void {
+    let cur: u64 = sched_current_thread()
+    if cur < (8 as u64) {
+        volatile_write(sched_slot(cur) + 2, 3 as u64)
+        // Release pipe ends held via stdio redirection (T54-pipes).
+        mut rj2: u64 = 0 as u64
+        loop rj2 < (3 as u64) {
+            let rv: u64 = volatile_read((fd_redir_base() + cur * (24 as u64) + rj2 * (8 as u64)) as @u64)
+            if rv >= (200 as u64) and rv <= (207 as u64) {
+                let pslot: u64 = (rv - (200 as u64)) / (2 as u64)
+                let field: u64 = (16 as u64) + ((rv - (200 as u64)) % (2 as u64)) * (8 as u64)
+                let cnt: u64 = volatile_read((pipe_ctrl_base() + pslot * (64 as u64) + field) as @u64)
+                if cnt > (0 as u64) {
+                    volatile_write((pipe_ctrl_base() + pslot * (64 as u64) + field) as @u64, cnt - (1 as u64))
+                }
+                // Last holder gone: free the slot for pipe2 reuse
+                // (exit-path releases bypass sys_pipe_close).
+                let rnow: u64 = volatile_read((pipe_ctrl_base() + pslot * (64 as u64) + (16 as u64)) as @u64)
+                let wnow: u64 = volatile_read((pipe_ctrl_base() + pslot * (64 as u64) + (24 as u64)) as @u64)
+                if rnow == (0 as u64) and wnow == (0 as u64) {
+                    volatile_write((pipe_ctrl_base() + pslot * (64 as u64) + (32 as u64)) as @u64, 0 as u64)
+                    volatile_write((pipe_ctrl_base() + pslot * (64 as u64) + (0 as u64)) as @u64, 0 as u64)
+                    volatile_write((pipe_ctrl_base() + pslot * (64 as u64) + (8 as u64)) as @u64, 0 as u64)
+                }
+            }
+            rj2 += 1
+        }
+        let par: u64 = volatile_read((sched_parent_base() + cur * (8 as u64)) as @u64)
+        if par < (8 as u64) and par != cur and volatile_read(sched_slot(par) + 2) != (0 as u64) {
+            let pm: u64 = volatile_read((sched_sig_pending_base() + par * (8 as u64)) as @u64)
+            volatile_write((sched_sig_pending_base() + par * (8 as u64)) as @u64, pm | (65536 as u64))
+        }
+    }
+}
+
+view act sched_set_parent(idx: u64, parent: u64) -> void {
+    if idx < (8 as u64) and parent < (8 as u64) {
+        volatile_write((sched_parent_base() + idx * (8 as u64)) as @u64, parent)
+    }
+}
+
+view act sched_parent_of(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_parent_base() + idx * (8 as u64)) as @u64)
+}
+
+// --- Dynamic thread lifecycle (T20/gap 4.3) ----------------------------------
+// Slot capacity is the table size (8). Dynamically created threads
+// get PMM-backed 16 KiB stacks (slot+4 = stack base; static-stack
+// threads keep slot+4 == 0 and are never freed by the reaper).
+// Thread functions may simply return: the fabricated frame's return
+// slot points at sched_thread_trampoline, which marks the thread
+// finished (state 3, zombie) and switches away. Zombies are reaped
+// (stack pages freed, slot cleared) by sched_create/sched_destroy/
+// sched_reap_done once no CPU lists them as current, so slots and
+// stack pages recycle indefinitely with no leak. Create/destroy/
+// reap/exit serialize on g_sched_lock (flags-save + cli + xchg, the
+// serial-lock pattern) so cross-CPU lifecycle ops cannot double-free.
+
+act sched_lock_acquire() -> u64 {
+    mut flags: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(flags))
+    asm("cli" ::: "memory")
+    mut held: bool = false
+    loop held == false {
+        mut want: u64 = 1 as u64
+        asm("lock xchg %0, (%1)" : "+r"(want) : "r"(@g_sched_lock) : "memory")
+        if want == (0 as u64) {
+            held = true
+        } else {
+            asm("pause" ::: "memory")
+        }
+    }
+    return flags
+}
+
+act sched_lock_release(flags: u64) -> void {
+    asm("" ::: "memory")
+    volatile_write(@g_sched_lock, 0 as u64)
+    asm("push %0; popfq" : : "r"(flags) : "memory")
+}
+
+// Reap one zombie slot (lock held by caller): free its PMM stack
+// pages and clear the slot, unless some CPU still runs it.
+act sched_reap_one_locked(idx: u64) -> bool {
+    let slot: @u64 = sched_slot(idx)
+    if volatile_read(slot + 2) != (3 as u64) {
+        return false
+    }
+    mut c: u64 = 0 as u64
+    loop c < (4 as u64) {
+        if volatile_read((sched_cpu_current_base() + c * (8 as u64)) as @u64) == idx {
+            return false
+        }
+        c += 1
+    }
+    // AS teardown (T25): per-thread address spaces (slot+5 != 0)
+    // are destroyed here — the thread is stopped on every CPU.
+    let cr3v: u64 = volatile_read(slot + 5)
+    if cr3v != (0 as u64) {
+        vmm_destroy_as(cr3v)
+        volatile_write(slot + 5, 0 as u64)
+    }
+    let base: u64 = volatile_read(slot + 4)
+    if base != (0 as u64) {
+        mut p: u64 = 0 as u64
+        loop p < (4 as u64) {
+            pmm_free_page(base + p * (4096 as u64))
+            p += 1
+        }
+        volatile_write(slot + 4, 0 as u64)
+    }
+    volatile_write(slot + 1, 0 as u64)
+    volatile_write(slot, 0 as u64)
+    volatile_write(slot + 6, (0 as u64) - (1 as u64))
+    volatile_write(slot + 7, 0 as u64)
+    volatile_write((sched_heap_cur_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_mmap_cur_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_sig_pending_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_sig_blocked_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_sig_stop_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_exit_stat_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_parent_base() + idx * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((fd_redir_base() + idx * (24 as u64)) as @u64, 0 as u64)
+    volatile_write((fd_redir_base() + idx * (24 as u64) + (8 as u64)) as @u64, 0 as u64)
+    volatile_write((fd_redir_base() + idx * (24 as u64) + (16 as u64)) as @u64, 0 as u64)
+    mut sgi: u64 = 0 as u64
+    loop sgi < (32 as u64) {
+        let cell: u64 = idx * (256 as u64) + sgi * (8 as u64)
+        volatile_write((sched_sig_handlers_base() + cell) as @u64, 0 as u64)
+        volatile_write((sched_sig_flags_base() + cell) as @u64, 0 as u64)
+        volatile_write((sched_sig_restorers_base() + cell) as @u64, 0 as u64)
+        volatile_write((sched_sig_sa_masks_base() + cell) as @u64, 0 as u64)
+        sgi += 1
+    }
+    volatile_write(slot + 2, 0 as u64)
+    return true
+}
+
+act sched_reap_done_locked() -> u64 {
+    mut n: u64 = 0 as u64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) {
+        if sched_reap_one_locked(idx) {
+            n += 1
+        }
+        idx += 1
+    }
+    return n
+}
+
+view act sched_current_cpu() -> u64 {
+    let cur: u64 = sched_current_thread()
+    if cur >= (8 as u64) {
+        return lapic_id()
+    }
+    return volatile_read((sched_thread_cpu_base() + cur * (8 as u64)) as @u64)
+}
+
+view act sched_is_enabled() -> bool {
+    return g_sched_enabled
+}
+
+view act sched_reap_done() -> u64 {
+    let flags: u64 = sched_lock_acquire()
+    let n: u64 = sched_reap_done_locked()
+    sched_lock_release(flags)
+    return n
+}
+
+view act sched_thread_state(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read(sched_slot(idx) + 2)
+}
+
+// Exit the calling thread: mark zombie (state 3) under the lock,
+// then force a switch (or park in hlt if nothing else is runnable).
+view act sched_exit() -> void {
+    let flags: u64 = sched_lock_acquire()
+    let cur: u64 = sched_current_thread()
+    if cur < (8 as u64) {
+        volatile_write(sched_slot(cur) + 2, 3 as u64)
+    }
+    sched_lock_release(flags)
+    asm("int $0x20")
+    loop {
+        asm("hlt")
+    }
+}
+
+// Entry wrapper for dynamically created threads: entered via the
+// fabricated iret frame with rdi=entry function, rsi=argument.
+// Calls the entry as a normal SysV function, then exits the
+// thread when it returns (instead of a fabricated return slot,
+// which would collide with the frame's SS slot at stack_top-8).
+act sched_thread_entry(entry: u64, arg: u64) -> void {
+    let f: act(u64) -> void = entry as act(u64) -> void
+    f(arg)
+    sched_exit()
+    loop {
+        asm("hlt")
+    }
+}
+
+// Create a kernel thread: entry(arg) on a fresh PMM-backed 16 KiB
+// stack, pinned to `cpu`. Returns the slot index (>= 1), or -1 when
+// the table is full (zombies are reaped first) or stacks are OOM.
+// The whole setup is lock+cli guarded so the argument poke and
+// trampoline return-slot write cannot race the first dispatch.
+view act sched_create(entry: u64, arg: u64, cpu: u64) -> i64 {
+    if g_sched_enabled == false {
+        return -1 as i64
+    }
+    let flags: u64 = sched_lock_acquire()
+    sched_reap_done_locked()
+    mut found: u64 = 9999 as u64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) and found == (9999 as u64) {
+        if volatile_read(sched_slot(idx) + 2) == (0 as u64) {
+            found = idx
+        }
+        idx += 1
+    }
+    if found == (9999 as u64) {
+        sched_lock_release(flags)
+        return -1 as i64
+    }
+    let stack_base: u64 = pmm_alloc_contig(4 as u64)
+    if stack_base == (0 as u64) {
+        sched_lock_release(flags)
+        return -1 as i64
+    }
+    let stack_top: u64 = stack_base + (16384 as u64)
+    let we: act(u64, u64) -> void = sched_thread_entry
+    sched_setup_thread_ex(found, we as u64, stack_top, cpu, 0x08 as u64, 0x10 as u64, stack_top - (8 as u64))
+    volatile_write(sched_slot(found) + 4, stack_base)
+    volatile_write(sched_slot(found) + 6, (0 as u64) - (1 as u64))
+    let frame: @Regs = (stack_top - (176 as u64)) as @Regs
+    frame.rdi = entry
+    frame.rsi = arg
+    sched_lock_release(flags)
+    return found as i64
+}
+
+// Destroy a thread: mark it zombie (state 3) under the lock; its
+// stack is freed by the reaper once no CPU runs it. Destroying the
+// calling thread transfers control away permanently (like exit).
+// Returns false for slot 0 (main) or an already-free slot.
+view act sched_destroy(idx: u64) -> bool {
+    if idx == (0 as u64) or idx >= (8 as u64) {
+        return false
+    }
+    let self_cur: u64 = sched_current_thread()
+    let flags: u64 = sched_lock_acquire()
+    let slot: @u64 = sched_slot(idx)
+    if volatile_read(slot + 2) == (0 as u64) {
+        sched_lock_release(flags)
+        return false
+    }
+    volatile_write(slot + 2, 3 as u64)
+    sched_lock_release(flags)
+    if idx == self_cur {
+        asm("int $0x20")
+        loop {
+            asm("hlt")
+        }
+    }
+    let nr: u64 = sched_reap_done()
+    return true
+}
+
+// Fabricate the initial saved frame for a thread on its own stack:
+// 22 u64 slots (Regs + iret frame), saved_rsp = stack_top - 176.
+// Entry is entered via iretq as if called: rsp = stack_top - 8.
+view act sched_setup_thread_ex(idx: u64, entry: u64, stack_top: u64, cpu: u64, cs_sel: u64, ss_sel: u64, user_rsp: u64) -> void {
+    // NOTE: fd_redir row intentionally not cleared here
+    // (fork/launcher copy inherited redirections in BEFORE
+    // setup publishes the thread; reap clears reused slots).
+    volatile_write((stack_top - (16384 as u64)) as @u64, stk_magic())
+    volatile_write((sched_prio_base() + idx * (8 as u64)) as @u64, 1 as u64)
+    let frame_addr: u64 = stack_top - (176 as u64)
+    let frame: @Regs = frame_addr as @Regs
+    let fp: @u64 = frame_addr as @u64
+    mut i: i32 = 0
+    loop i < 22 {
+        volatile_write(fp + i, 0 as u64)
+        i += 1
+    }
+    frame.rip = entry
+    frame.cs = cs_sel
+    frame.rflags = 0x202 as u64
+    frame.rsp = user_rsp
+    frame.ss = ss_sel
+    let slot: @u64 = (sched_table_base() + idx * (64 as u64)) as @u64
+    volatile_write(slot, frame_addr)
+    volatile_write(slot + 1, stack_top)
+    volatile_write(slot + 2, 1 as u64)
+    volatile_write(slot + 3, 0 as u64)
+    volatile_write(slot + 4, 0 as u64)
+    // slot+5 (cr3) intentionally untouched: owned by
+    // sched_new_address_space / sched_init (0 = keep current AS).
+    volatile_write((sched_thread_cpu_base() + idx * (8 as u64)) as @u64, cpu)
+}
+
+// Kernel-thread wrapper: the iret frame rsp is the kernel stack
+// top minus 8 (entered as if called). Ring-3 threads use _ex with
+// a separate user stack top for frame.rsp.
+view act sched_setup_thread(idx: u64, entry: u64, stack_top: u64, cpu: u64, cs_sel: u64, ss_sel: u64) -> void {
+    sched_setup_thread_ex(idx, entry, stack_top, cpu, cs_sel, ss_sel, stack_top - (8 as u64))
+}
+
+// Allocate a per-thread address space (M18): fresh zeroed PML4
+// shallow-cloned from the current CR3 (kernel/identity/MMIO lower
+// tables shared; private mappings in unpopulated PML4 slots are
+// per-thread). Stored in the thread's cr3 slot (offset +40); the
+// GAS swap loads it on switch-in (0 = keep current AS).
+view act sched_new_address_space(idx: u64) -> u64 {
+    let page: u64 = pmm_alloc_page()
+    if page == (0 as u64) {
+        serial_write("[sched] FAIL new AS: out of memory\r\n")
+        return 0 as u64
+    }
+    vmm_zero_page(page)
+    let src: @u64 = vmm_current_cr3() as @u64
+    let dst: @u64 = page as @u64
+    mut i: i32 = 0
+    loop i < 512 {
+        volatile_write(dst + i, volatile_read(src + i))
+        i += 1
+    }
+    // Deep-copy slot-0 PDPT subtrees (M19, generalized T30):
+    // identity mappings live there, and vmm_map splits PS entries
+    // in the PDs when mapping private pages — shared PDs/PTs would
+    // leak splits across address spaces (and destroy would free
+    // shared kernel tables). Every present PDPT entry gets a fresh
+    // PD copy; split PTs inside are deep-copied too, so the clone
+    // owns its whole slot-0 subtree. PS leaves copy verbatim
+    // (shared phys pages; dropped only at destroy).
+    let pml4e0: u64 = volatile_read(dst)
+    if (pml4e0 & (1 as u64)) != (0 as u64) {
+        let new_pdpt: u64 = pmm_alloc_page()
+        if new_pdpt == (0 as u64) {
+            serial_write("[sched] FAIL new AS: PDPT alloc\r\n")
+            return 0 as u64
+        }
+        vmm_zero_page(new_pdpt)
+        let src_pdpt: @u64 = (pml4e0 & ~(4095 as u64)) as @u64
+        let dst_pdpt: @u64 = new_pdpt as @u64
+        mut j: i32 = 0
+        loop j < 512 {
+            volatile_write(dst_pdpt + j, volatile_read(src_pdpt + j))
+            j += 1
+        }
+        mut jj: i32 = 0
+        loop jj < 512 {
+            let pe: u64 = volatile_read(dst_pdpt + jj)
+            if (pe & (1 as u64)) != (0 as u64) and (pe & (128 as u64)) == (0 as u64) {
+                let new_pd: u64 = pmm_alloc_page()
+                if new_pd == (0 as u64) {
+                    serial_write("[sched] FAIL new AS: PD alloc\r\n")
+                    return 0 as u64
+                }
+                vmm_zero_page(new_pd)
+                let src_pd: @u64 = (pe & ~(4095 as u64)) as @u64
+                let dst_pd: @u64 = new_pd as @u64
+                mut k: i32 = 0
+                loop k < 512 {
+                    let pde: u64 = volatile_read(src_pd + k)
+                    if (pde & (1 as u64)) != (0 as u64) and (pde & (128 as u64)) == (0 as u64) {
+                        let new_pt: u64 = pmm_alloc_page()
+                        if new_pt == (0 as u64) {
+                            serial_write("[sched] FAIL new AS: PT alloc\r\n")
+                            return 0 as u64
+                        }
+                        vmm_zero_page(new_pt)
+                        let src_pt: @u64 = (pde & ~(4095 as u64)) as @u64
+                        let dst_pt: @u64 = new_pt as @u64
+                        mut m: i32 = 0
+                        loop m < 512 {
+                            mut pte_copy: u64 = volatile_read(src_pt + m)
+                            // T54: never clone ownership of the
+                            // source AS's USER leaves (spawn clones
+                            // a live user thread; destroy would free
+                            // the parent's pages). Supervisor leaves
+                            // (identity/MMIO) copy verbatim.
+                            if (pte_copy & (4 as u64)) != (0 as u64) {
+                                pte_copy = 0 as u64
+                            }
+                            volatile_write(dst_pt + m, pte_copy)
+                            m += 1
+                        }
+                        volatile_write(dst_pd + k, new_pt | (pde & (4095 as u64)))
+                    } else {
+                        if (pde & (4 as u64)) != (0 as u64) {
+                            volatile_write(dst_pd + k, 0 as u64)
+                        } else {
+                            volatile_write(dst_pd + k, pde)
+                        }
+                    }
+                    k += 1
+                }
+                volatile_write(dst_pdpt + jj, new_pd | (pe & (4095 as u64)))
+            }
+            jj += 1
+        }
+        volatile_write(dst, new_pdpt | (pml4e0 & (0xFFF as u64)))
+    }
+    volatile_write(sched_slot(idx) + 5, page)
+    return page
+}
+
+// fork (T54): clone the calling thread's AS COW-style into a
+// fresh slot. Present USER leaves in the slot-0 subtree are
+// shared read-only (refcount++, W cleared, bit9 marked in BOTH
+// parent and child PTEs); supervisor leaves and demand tags
+// copy verbatim. Signal state: blocked mask + handler tables
+// inherited, pending cleared. Brk/mmap cursors restart at the
+// child's own arenas (parent-arena pages stay mapped COW in
+// the child until its AS is destroyed). Returns child slot.
+view act sched_fork_prepare(parent_rip: u64, parent_rsp: u64, parent_rflags: u64, cpu: u64) -> i64 {
+    let parent: u64 = sched_current_thread()
+    if parent >= (8 as u64) or g_sched_enabled == false {
+        return -1 as i64
+    }
+    sched_reap_done()
+    mut slot_i: i64 = -1 as i64
+    mut idx: u64 = 1 as u64
+    loop idx < (8 as u64) and slot_i < (0 as i64) {
+        if volatile_read(sched_slot(idx) + 2) == (0 as u64) {
+            slot_i = idx as i64
+        }
+        idx += 1
+    }
+    if slot_i < (0 as i64) {
+        return -1 as i64
+    }
+    let s: u64 = slot_i as u64
+    let page: u64 = pmm_alloc_page()
+    if page == (0 as u64) {
+        return -1 as i64
+    }
+    vmm_zero_page(page)
+    let src_root: @u64 = vmm_current_cr3() as @u64
+    let dst_root: @u64 = page as @u64
+    mut ci: i32 = 0
+    loop ci < 512 {
+        volatile_write(dst_root + ci, volatile_read(src_root + ci))
+        ci += 1
+    }
+    let pml4e0: u64 = volatile_read(dst_root)
+    if (pml4e0 & (1 as u64)) != (0 as u64) {
+        let new_pdpt: u64 = pmm_alloc_page()
+        if new_pdpt == (0 as u64) {
+            pmm_free_page(page)
+            return -1 as i64
+        }
+        vmm_zero_page(new_pdpt)
+        let src_pdpt: @u64 = (pml4e0 & ~(4095 as u64)) as @u64
+        let dst_pdpt: @u64 = new_pdpt as @u64
+        mut jj2: i32 = 0
+        loop jj2 < 512 {
+            volatile_write(dst_pdpt + jj2, volatile_read(src_pdpt + jj2))
+            jj2 += 1
+        }
+        mut jj: i32 = 0
+        loop jj < 512 {
+            let pe: u64 = volatile_read(dst_pdpt + jj)
+            if (pe & (1 as u64)) != (0 as u64) and (pe & (128 as u64)) == (0 as u64) {
+                let new_pd: u64 = pmm_alloc_page()
+                if new_pd == (0 as u64) {
+                    pmm_free_page(page)
+                    return -1 as i64
+                }
+                vmm_zero_page(new_pd)
+                let src_pd: @u64 = (pe & ~(4095 as u64)) as @u64
+                let dst_pd: @u64 = new_pd as @u64
+                mut k: i32 = 0
+                loop k < 512 {
+                    let pde: u64 = volatile_read(src_pd + k)
+                    if (pde & (1 as u64)) != (0 as u64) and (pde & (128 as u64)) == (0 as u64) {
+                        let new_pt: u64 = pmm_alloc_page()
+                        if new_pt == (0 as u64) {
+                            pmm_free_page(page)
+                            return -1 as i64
+                        }
+                        vmm_zero_page(new_pt)
+                        let src_pt: @u64 = (pde & ~(4095 as u64)) as @u64
+                        let dst_pt: @u64 = new_pt as @u64
+                        mut m: i32 = 0
+                        loop m < 512 {
+                            mut pte_copy: u64 = volatile_read(src_pt + m)
+                            if (pte_copy & (1 as u64)) != (0 as u64) and (pte_copy & (4 as u64)) != (0 as u64) {
+                                let lphys: u64 = pte_copy & (0x000FFFFFFFFFFFF000 as u64)
+                                if lphys >= vmm_kend() and lphys < pmm_ram_limit() {
+                                    let r: u64 = cow_ref_get(lphys)
+                                    if r == (0 as u64) {
+                                        cow_ref_set(lphys, 2 as u64)
+                                    } else {
+                                        cow_ref_set(lphys, r + (1 as u64))
+                                    }
+                                    pte_copy = (pte_copy & ~(2 as u64)) | (512 as u64)
+                                    volatile_write(src_pt + m, pte_copy)
+                                    invlpg(((jj as u64) << (30 as u64)) | ((k as u64) << (21 as u64)) | ((m as u64) << (12 as u64)))
+                                }
+                            }
+                            volatile_write(dst_pt + m, pte_copy)
+                            m += 1
+                        }
+                        volatile_write(dst_pd + k, new_pt | (pde & (4095 as u64)))
+                    } else {
+                        if (pde & (1 as u64)) != (0 as u64) and (pde & (4 as u64)) != (0 as u64) {
+                            volatile_write(dst_pd + k, 0 as u64)
+                        } else {
+                            volatile_write(dst_pd + k, pde)
+                        }
+                    }
+                    k += 1
+                }
+                volatile_write(dst_pdpt + jj, new_pd | (pe & (4095 as u64)))
+            }
+            jj += 1
+        }
+        volatile_write(dst_root, new_pdpt | (pml4e0 & (4095 as u64)))
+    }
+    volatile_write(sched_slot(s) + 5, page)
+    // Signal inheritance: blocked copied, pending cleared,
+    // per-signal tables copied verbatim.
+    volatile_write((sched_sig_blocked_base() + s * (8 as u64)) as @u64, volatile_read((sched_sig_blocked_base() + parent * (8 as u64)) as @u64))
+    volatile_write((sched_sig_pending_base() + s * (8 as u64)) as @u64, 0 as u64)
+    mut si2: u64 = 0 as u64
+    loop si2 < (32 as u64) {
+        let scell: u64 = s * (256 as u64) + si2 * (8 as u64)
+        let pcell: u64 = parent * (256 as u64) + si2 * (8 as u64)
+        volatile_write((sched_sig_handlers_base() + scell) as @u64, volatile_read((sched_sig_handlers_base() + pcell) as @u64))
+        volatile_write((sched_sig_flags_base() + scell) as @u64, volatile_read((sched_sig_flags_base() + pcell) as @u64))
+        volatile_write((sched_sig_restorers_base() + scell) as @u64, volatile_read((sched_sig_restorers_base() + pcell) as @u64))
+        volatile_write((sched_sig_sa_masks_base() + scell) as @u64, volatile_read((sched_sig_sa_masks_base() + pcell) as @u64))
+        si2 += 1
+    }
+    volatile_write((sched_heap_cur_base() + s * (8 as u64)) as @u64, 0 as u64)
+    volatile_write((sched_mmap_cur_base() + s * (8 as u64)) as @u64, 0 as u64)
+    let kstack: u64 = sched_stacks_base() + s * (16384 as u64)
+    // fd redirection inheritance (T54-pipes) BEFORE setup
+    // publishes the child runnable (setup no longer clears
+    // the row; reap does).
+    mut rj: u64 = 0 as u64
+    loop rj < (3 as u64) {
+        let rv2: u64 = volatile_read((fd_redir_base() + parent * (24 as u64) + rj * (8 as u64)) as @u64)
+        volatile_write((fd_redir_base() + s * (24 as u64) + rj * (8 as u64)) as @u64, rv2)
+        rj += 1
+    }
+    // Pipe inheritance (T54-pipes): pipe fds are global numbers
+    // (200-207), so a fork duplicates both ends of every live
+    // pipe. This keeps refcounts (and the state word) alive
+    // across the parent's close() calls, so a child that dup2()s
+    // its inherited ends after the parent closed its own still
+    // validates. Redir'd ends are covered by the same inc;
+    // exit releases redir refs in sched_mark_current_done.
+    mut pk: u64 = 0 as u64
+    loop pk < (4 as u64) {
+        if volatile_read((pipe_ctrl_base() + pk * (64 as u64) + (32 as u64)) as @u64) != (0 as u64) {
+            volatile_write((pipe_ctrl_base() + pk * (64 as u64) + (16 as u64)) as @u64, volatile_read((pipe_ctrl_base() + pk * (64 as u64) + (16 as u64)) as @u64) + (1 as u64))
+            volatile_write((pipe_ctrl_base() + pk * (64 as u64) + (24 as u64)) as @u64, volatile_read((pipe_ctrl_base() + pk * (64 as u64) + (24 as u64)) as @u64) + (1 as u64))
+        }
+        pk += 1
+    }
+    sched_setup_thread_ex(s, parent_rip, kstack, cpu, 0x23 as u64, 0x1B as u64, parent_rsp)
+    let fr: @Regs = (kstack - (176 as u64)) as @Regs
+    fr.rflags = parent_rflags
+    volatile_write((sched_prio_base() + s * (8 as u64)) as @u64, volatile_read((sched_prio_base() + parent * (8 as u64)) as @u64))
+    volatile_write((sched_parent_base() + s * (8 as u64)) as @u64, parent)
+    return slot_i
+}
+
+// MSI delivery counter (T18; vectors >= 40).
+mut g_msi_count: u64 = 0 as u64
+
+view act msi_count() -> u64 {
+    return g_msi_count
+}
+
+// PCI INTx delivery counters (T17; INTx pins stay masked until a
+// driver claims them, so these normally stay 0).
+mut g_intx0: u64 = 0 as u64
+mut g_intx1: u64 = 0 as u64
+mut g_intx2: u64 = 0 as u64
+mut g_intx3: u64 = 0 as u64
+
+view act pci_intx_count(pin: u64) -> u64 {
+    if pin == (0 as u64) {
+        return g_intx0
+    } else if pin == (1 as u64) {
+        return g_intx1
+    } else if pin == (2 as u64) {
+        return g_intx2
+    }
+    return g_intx3
+}
+
+// Demand fault-in (T26): #PF on a not-present demand PTE (tags in
+// vmm.vl) allocates the page (zeroed, or copied from the boot
+// module for file pages), installs it, and lets the faulting
+// instruction retry. Returns false for any other fault (caller
+// falls through to the exception/fault-kill paths).
+act sched_demand_fault_in(err: u64) -> bool {
+    let va: u64 = read_cr2()
+    let root: u64 = vmm_current_cr3()
+    let e4: u64 = tab_read(root, (va >> (39 as u64)) & (511 as u64))
+    if (e4 & (1 as u64)) == (0 as u64) {
+        return false
+    }
+    let pdpt: u64 = e4 & phys_mask()
+    let e2: u64 = tab_read(pdpt, (va >> (30 as u64)) & (511 as u64))
+    if (e2 & (1 as u64)) == (0 as u64) or (e2 & (128 as u64)) != (0 as u64) {
+        return false
+    }
+    let pd: u64 = e2 & phys_mask()
+    let e3: u64 = tab_read(pd, (va >> (21 as u64)) & (511 as u64))
+    if (e3 & (1 as u64)) == (0 as u64) or (e3 & (128 as u64)) != (0 as u64) {
+        return false
+    }
+    let pt: u64 = e3 & phys_mask()
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    let pte: u64 = tab_read(pt, pt_idx)
+    if (pte & (1 as u64)) != (0 as u64) {
+        // Present page: only a COW write fault is handled here
+        // (T54-fork): writable=0, marker bit9 set, file bit10
+        // clear, error code shows a data write (not fetch).
+        if (err & (2 as u64)) == (0 as u64) {
+            return false
+        }
+        if (err & (16 as u64)) != (0 as u64) {
+            return false
+        }
+        if (pte & (2 as u64)) != (0 as u64) {
+            return false
+        }
+        if (pte & (512 as u64)) == (0 as u64) {
+            return false
+        }
+        let oldpa: u64 = pte & (0x000FFFFFFFFFFFF000 as u64)
+        let r: u64 = cow_ref_get(oldpa)
+        if r == (0 as u64) {
+            // Never shared (e.g. read-only demand-file page):
+            // a genuine protection fault, not COW.
+            return false
+        }
+        if r <= (1 as u64) {
+            // Sole owner: privatize in place.
+            tab_write(pt, pt_idx, (pte | (2 as u64)) & ~(1536 as u64))
+            invlpg(va)
+            return true
+        }
+        let newpa: u64 = pmm_alloc_page()
+        if newpa == (0 as u64) {
+            return false
+        }
+        mut ci2: u64 = 0 as u64
+        loop ci2 < (512 as u64) {
+            volatile_write((newpa + ci2 * (8 as u64)) as @u64, volatile_read((oldpa + ci2 * (8 as u64)) as @u64))
+            ci2 += 1
+        }
+        cow_ref_set(oldpa, r - (1 as u64))
+        cow_ref_set(newpa, 1 as u64)
+        let fl: u64 = ((pte & ((1 as u64) << (63 as u64))) | (pte & (4095 as u64))) & ~(1536 as u64)
+        tab_write(pt, pt_idx, newpa | fl | (2 as u64))
+        invlpg(va)
+        return true
+    }
+    let tag: u64 = (pte >> (9 as u64)) & (7 as u64)
+    if tag == (5 as u64) {
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) {
+            return false
+        }
+        zero_page(pg)
+        let fl: u64 = (3 as u64) | (512 as u64) | (pte & (4 as u64)) | (pte & ((1 as u64) << (63 as u64)))
+        tab_write(pt, pt_idx, pg | fl)
+        invlpg(va)
+        return true
+    }
+    if tag == (6 as u64) {
+        let module: u64 = (pte >> (42 as u64)) & (7 as u64)
+        let off: u64 = ((pte >> (12 as u64)) & (0x3FFFFFF as u64)) << (12 as u64)
+        let src: u64 = boot_module_addr(module)
+        let sz: u64 = boot_module_size(module)
+        if src == (0 as u64) or off >= sz {
+            return false
+        }
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) {
+            return false
+        }
+        zero_page(pg)
+        mut n: u64 = sz - off
+        if n > (4096 as u64) {
+            n = 4096 as u64
+        }
+        mut ci: u64 = 0 as u64
+        loop ci < n {
+            volatile_write((pg + ci) as @u8, volatile_read((src + off + ci) as @u8))
+            ci += 1
+        }
+        let fl2: u64 = (1 as u64) | (512 as u64) | (1024 as u64) | (pte & (4 as u64)) | (pte & ((1 as u64) << (63 as u64)))
+        tab_write(pt, pt_idx, pg | fl2)
+        invlpg(va)
+        return true
+    }
+    return false
+}
+
+// --- Signals (T40, gap 8.4) -------------------------------------------------
+// Lite model: signals 1..31, per-thread pending/blocked masks and
+// per-signal handler/flags/restorer/mask tables in GAS (sched.S).
+// Delivery points: timer interrupt (user CS) and syscall return.
+// Default actions: 0 ignore, 1 terminate, 2 stop (state 5),
+// 3 continue. SIGKILL (9) and SIGSTOP (19) cannot be blocked or
+// caught. Faults (vec<32 CPL3) become SIGSEGV-class signals when
+// a handler is installed, else the T8 fault-kill path (with the
+// wait status recorded). Exit-status words (T40): normal exit ->
+// (code & 0xff) << 8; signal death -> signo; stopped ->
+// (signo << 8) | 0x7f (reported by waitpid WUNTRACED).
+
+view act sched_exit_status(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_exit_stat_base() + idx * (8 as u64)) as @u64)
+}
+
+view act sched_reap_one(idx: u64) -> bool {
+    let flags: u64 = sched_lock_acquire()
+    let r: bool = sched_reap_one_locked(idx)
+    sched_lock_release(flags)
+    return r
+}
+
+act sig_cell(idx: u64, signo: u64) -> u64 {
+    return idx * (256 as u64) + (signo - (1 as u64)) * (8 as u64)
+}
+
+view act sig_handler_of(idx: u64, signo: u64) -> u64 {
+    if idx >= (8 as u64) or signo < (1 as u64) or signo > (31 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_handlers_base() + sig_cell(idx, signo)) as @u64)
+}
+
+view act sig_flags_of(idx: u64, signo: u64) -> u64 {
+    if idx >= (8 as u64) or signo < (1 as u64) or signo > (31 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_flags_base() + sig_cell(idx, signo)) as @u64)
+}
+
+view act sig_restorer_of(idx: u64, signo: u64) -> u64 {
+    if idx >= (8 as u64) or signo < (1 as u64) or signo > (31 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_restorers_base() + sig_cell(idx, signo)) as @u64)
+}
+
+view act sig_sa_mask_of(idx: u64, signo: u64) -> u64 {
+    if idx >= (8 as u64) or signo < (1 as u64) or signo > (31 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_sa_masks_base() + sig_cell(idx, signo)) as @u64)
+}
+
+view act sig_set_handler(idx: u64, signo: u64, handler: u64, flags: u64, restorer: u64, mask: u64) -> void {
+    if idx >= (8 as u64) or signo < (1 as u64) or signo > (31 as u64) {
+        return
+    }
+    let cell: u64 = sig_cell(idx, signo)
+    volatile_write((sched_sig_handlers_base() + cell) as @u64, handler)
+    volatile_write((sched_sig_flags_base() + cell) as @u64, flags)
+    volatile_write((sched_sig_restorers_base() + cell) as @u64, restorer)
+    volatile_write((sched_sig_sa_masks_base() + cell) as @u64, mask)
+}
+
+view act sig_blocked_get(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_blocked_base() + idx * (8 as u64)) as @u64)
+}
+
+view act sig_blocked_set(idx: u64, mask: u64) -> void {
+    if idx < (8 as u64) {
+        volatile_write((sched_sig_blocked_base() + idx * (8 as u64)) as @u64, mask & ~(65792 as u64))
+    }
+}
+
+view act sig_pending_get(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_pending_base() + idx * (8 as u64)) as @u64)
+}
+
+view act sig_pending_set(idx: u64, mask: u64) -> void {
+    if idx < (8 as u64) {
+        volatile_write((sched_sig_pending_base() + idx * (8 as u64)) as @u64, mask)
+    }
+}
+
+view act sig_pending_clear(idx: u64, signo: u64) -> void {
+    if idx < (8 as u64) {
+        let m: u64 = volatile_read((sched_sig_pending_base() + idx * (8 as u64)) as @u64)
+        volatile_write((sched_sig_pending_base() + idx * (8 as u64)) as @u64, m & ~((1 as u64) << ((signo - (1 as u64)) & (63 as u64))))
+    }
+}
+
+// Lowest pending signal not effectively blocked (KILL/STOP bits
+// stripped from the blocked mask: 1<<8 | 1<<18 = 0x40100).
+view act sig_next_pending(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    let pend: u64 = volatile_read((sched_sig_pending_base() + idx * (8 as u64)) as @u64)
+    let eff: u64 = volatile_read((sched_sig_blocked_base() + idx * (8 as u64)) as @u64) & ~(65792 as u64)
+    let ready: u64 = pend & ~eff
+    mut s: u64 = 1 as u64
+    loop s <= (31 as u64) {
+        if (ready & ((1 as u64) << (s - (1 as u64)))) != (0 as u64) {
+            return s
+        }
+        s += 1
+    }
+    return 0 as u64
+}
+
+// Default action: 0 ignore, 1 terminate, 2 stop, 3 continue.
+view act sig_default_action(signo: u64) -> u64 {
+    if signo == (17 as u64) or signo == (23 as u64) or signo == (28 as u64) {
+        return 0 as u64
+    }
+    if signo == (18 as u64) {
+        return 3 as u64
+    }
+    if signo == (19 as u64) or signo == (20 as u64) or signo == (21 as u64) or signo == (22 as u64) {
+        return 2 as u64
+    }
+    return 1 as u64
+}
+
+act sig_errno(code: u64) -> void {
+    let cur: u64 = sched_current_thread()
+    if cur < (8 as u64) {
+        volatile_write(sched_slot(cur) + 7, code)
+    }
+}
+
+// kill() core: 0 ok, -1 with errno (EINVAL=22, ESRCH=3) in the
+// CALLER's slot. CONT to a stopped thread wakes it immediately.
+view act sig_send(pid: i64, signo: u64) -> i64 {
+    if signo > (31 as u64) {
+        sig_errno(22 as u64)
+        return -1 as i64
+    }
+    if pid < (0 as i64) {
+        sig_errno(22 as u64)
+        return -1 as i64
+    }
+    if pid > (7 as i64) {
+        sig_errno(3 as u64)
+        return -1 as i64
+    }
+    let idx: u64 = pid as u64
+    let state: u64 = volatile_read(sched_slot(idx) + 2)
+    if state == (0 as u64) {
+        sig_errno(3 as u64)
+        return -1 as i64
+    }
+    if signo == (0 as u64) {
+        return 0 as i64
+    }
+    if signo == (18 as u64) and state == (5 as u64) {
+        volatile_write(sched_slot(idx) + 2, 1 as u64)
+        sig_pending_clear(idx, signo)
+        return 0 as i64
+    }
+    let m: u64 = volatile_read((sched_sig_pending_base() + idx * (8 as u64)) as @u64)
+    volatile_write((sched_sig_pending_base() + idx * (8 as u64)) as @u64, m | ((1 as u64) << (signo - (1 as u64))))
+    return 0 as i64
+}
+
+view act sig_stop_current(signo: u64) -> void {
+    let idx: u64 = sched_current_thread()
+    if idx < (8 as u64) {
+        let flags: u64 = sched_lock_acquire()
+        volatile_write(sched_slot(idx) + 2, 5 as u64)
+        volatile_write((sched_sig_stop_base() + idx * (8 as u64)) as @u64, signo)
+        sched_lock_release(flags)
+    }
+}
+
+view act sig_stop_signo(idx: u64) -> u64 {
+    if idx >= (8 as u64) {
+        return 0 as u64
+    }
+    return volatile_read((sched_sig_stop_base() + idx * (8 as u64)) as @u64)
+}
+
+// Record signal death for the CURRENT thread (exit_codes lane and
+// wait status), then mark it done. Caller forces a reschedule.
+view act sig_mark_terminated(signo: u64) -> void {
+    let idx: u64 = sched_current_thread()
+    if idx < (8 as u64) {
+        volatile_write((sched_exit_stat_base() + idx * (8 as u64)) as @u64, signo)
+        volatile_write((sched_exit_codes_base() + idx * (8 as u64)) as @u64, (128 as u64) + signo)
+    }
+    sched_mark_current_done()
+}
+
+// Write the delivery frame for `signo` on the user stack below
+// u_rsp (snap holds the interrupted registers; blocked/signo are
+// filled here). New blocked mask = old | sa_mask | signo bit.
+// Returns the new user rsp (pointing at the restorer qword).
+view act sig_write_frame(idx: u64, signo: u64, restorer: u64, u_rsp: u64, snap: @SigFrame) -> u64 {
+    let frame_va: u64 = (u_rsp - (168 as u64)) & ~(15 as u64)
+    snap.blocked = volatile_read((sched_sig_blocked_base() + idx * (8 as u64)) as @u64)
+    snap.signo = signo
+    let fp: @SigFrame = frame_va as @SigFrame
+    smap_on()
+    fp.rax = snap.rax
+    fp.rbx = snap.rbx
+    fp.rcx = snap.rcx
+    fp.rdx = snap.rdx
+    fp.rsi = snap.rsi
+    fp.rdi = snap.rdi
+    fp.rbp = snap.rbp
+    fp.r8 = snap.r8
+    fp.r9 = snap.r9
+    fp.r10 = snap.r10
+    fp.r11 = snap.r11
+    fp.r12 = snap.r12
+    fp.r13 = snap.r13
+    fp.r14 = snap.r14
+    fp.r15 = snap.r15
+    fp.rsp = snap.rsp
+    fp.rip = snap.rip
+    fp.rflags = snap.rflags
+    fp.blocked = snap.blocked
+    fp.signo = snap.signo
+    volatile_write((frame_va + (160 as u64)) as @u64, restorer)
+    smap_off()
+    let new_blocked: u64 = snap.blocked | sig_sa_mask_of(idx, signo) | ((1 as u64) << (signo - (1 as u64)))
+    volatile_write((sched_sig_blocked_base() + idx * (8 as u64)) as @u64, new_blocked & ~(65792 as u64))
+    sig_pending_clear(idx, signo)
+    return frame_va + (160 as u64)
+}
+
+// Timer-path delivery against the interrupt Regs frame. Acts on
+// the current thread only when the interrupted context is CPL3.
+// Returns true when the frame was redirected to a handler.
+view act sig_deliver_interrupt(regs: @Regs) -> bool {
+    if (regs.cs & (3 as u64)) != (3 as u64) {
+        return false
+    }
+    if g_sched_enabled == false {
+        return false
+    }
+    let idx: u64 = sched_current_thread()
+    if idx >= (8 as u64) {
+        return false
+    }
+    let signo: u64 = sig_next_pending(idx)
+    if signo == (0 as u64) {
+        return false
+    }
+    mut handler: u64 = sig_handler_of(idx, signo)
+    if signo == (9 as u64) or signo == (19 as u64) {
+        handler = 0 as u64
+    }
+    if handler > (1 as u64) {
+        mut snap: SigFrame
+        snap.rax = regs.rax
+        snap.rbx = regs.rbx
+        snap.rcx = regs.rcx
+        snap.rdx = regs.rdx
+        snap.rsi = regs.rsi
+        snap.rdi = regs.rdi
+        snap.rbp = regs.rbp
+        snap.r8 = regs.r8
+        snap.r9 = regs.r9
+        snap.r10 = regs.r10
+        snap.r11 = regs.r11
+        snap.r12 = regs.r12
+        snap.r13 = regs.r13
+        snap.r14 = regs.r14
+        snap.r15 = regs.r15
+        snap.rsp = regs.rsp
+        snap.rip = regs.rip
+        snap.rflags = regs.rflags
+        snap.blocked = 0 as u64
+        snap.signo = 0 as u64
+        let new_rsp: u64 = sig_write_frame(idx, signo, sig_restorer_of(idx, signo), regs.rsp, @snap)
+        regs.rip = handler
+        regs.rsp = new_rsp
+        regs.rdi = signo
+        return true
+    }
+    if handler == (1 as u64) {
+        sig_pending_clear(idx, signo)
+        return false
+    }
+    let actn: u64 = sig_default_action(signo)
+    if actn == (1 as u64) {
+        sig_pending_clear(idx, signo)
+        sig_mark_terminated(signo)
+        return false
+    }
+    if actn == (2 as u64) {
+        sig_pending_clear(idx, signo)
+        sig_stop_current(signo)
+        return false
+    }
+    sig_pending_clear(idx, signo)
+    return false
+}
+
+view act sig_for_fault(vec: u64) -> u64 {
+    if vec == (0 as u64) {
+        return 8 as u64
+    }
+    if vec == (1 as u64) or vec == (3 as u64) {
+        return 5 as u64
+    }
+    if vec == (4 as u64) or vec == (6 as u64) {
+        return 4 as u64
+    }
+    if vec == (7 as u64) {
+        return 7 as u64
+    }
+    return 11 as u64
+}
+
+// --- Dispatch (called from isr.S with @Regs in rdi) --------------------------
+
+act isr_dispatch(regs: @Regs) -> void {
+    let vec: u64 = regs.vector
+    // Unified-GDT CS upgrade (T24): APs enter long mode on the blob
+    // transition CS (0x18, cached descriptor); under the unified
+    // GDT 0x18 is udata, so rewrite saved CS 0x18 -> 0x08 (kcode64)
+    // on the first interrupt return. BSP/user frames never carry
+    // CPL0 CS=0x18, so this only fires during AP bring-up.
+    if regs.cs == (0x18 as u64) {
+        regs.cs = 0x08 as u64
+    }
+    if vec == (32 as u64) {
+        let tick_ptr: @u64 = sched_tick_ptr(lapic_id())
+        let tick: u64 = volatile_read(tick_ptr) + (1 as u64)
+        volatile_write(tick_ptr, tick)
+        if tick % 100 == (0 as u64) {
+            klog_dec("tick ", tick)
+        }
+        irq_eoi(vec)
+        sig_deliver_interrupt(regs)
+        sched_on_timer()
+        return
+    }
+    if vec == (33 as u64) {
+        let code: u8 = inb(0x60 as u16)
+        if code == (0xE0 as u8) {
+            g_kbd_ext = 1 as u64
+            irq_eoi(vec)
+            return
+        }
+        let ext: bool = g_kbd_ext != (0 as u64)
+        g_kbd_ext = 0 as u64
+        let rel: bool = code >= (0x80 as u8)
+        mut mk: u8 = code
+        if rel {
+            mk = code & (0x7F as u8)
+        }
+        // Modifiers update state silently (E0 forms included).
+        if mk == (0x2A as u8) or mk == (0x36 as u8) {
+            if rel {
+                g_kbd_shift = 0 as u64
+            } else {
+                g_kbd_shift = 1 as u64
+            }
+            irq_eoi(vec)
+            return
+        }
+        if mk == (0x1D as u8) {
+            if rel {
+                g_kbd_ctrl = 0 as u64
+            } else {
+                g_kbd_ctrl = 1 as u64
+            }
+            irq_eoi(vec)
+            return
+        }
+        if mk == (0x38 as u8) {
+            if rel {
+                g_kbd_alt = 0 as u64
+            } else {
+                g_kbd_alt = 1 as u64
+            }
+            irq_eoi(vec)
+            return
+        }
+        if mk == (0x3A as u8) {
+            if rel == false {
+                g_kbd_caps = g_kbd_caps ^ (1 as u64)
+            }
+            irq_eoi(vec)
+            return
+        }
+        let base: u8 = scancode_to_char(mk)
+        let is_letter: bool = base >= ('a' as u8) and base <= ('z' as u8)
+        if rel {
+            if mk == (0x1C as u8) {
+                serial_write_nm("key-up: <enter>\r\n")
+            } else if mk == (0x0E as u8) {
+                serial_write_nm("key-up: <backspace>\r\n")
+            } else if g_kbd_ctrl != (0 as u64) and is_letter {
+                serial_write_nm("key-up: ^")
+                serial_putc_nm(base - (32 as u8))
+                serial_write_nm("\r\n")
+            } else {
+                let ch: u8 = kbd_char_for(mk)
+                if ch != (0 as u8) {
+                    serial_write_nm("key-up: ")
+                    serial_putc_nm(ch)
+                    serial_write_nm("\r\n")
+                }
+            }
+        } else {
+            if mk == (0x1C as u8) {
+                serial_write_nm("key: <enter>\r\n")
+                serial_ld_process(13 as u8)
+            } else if mk == (0x0E as u8) {
+                serial_write_nm("key: <backspace>\r\n")
+                serial_ld_process(127 as u8)
+            } else if g_kbd_ctrl != (0 as u64) and is_letter {
+                serial_write_nm("key: ^")
+                serial_putc_nm(base - (32 as u8))
+                serial_write_nm("\r\n")
+                serial_ld_process(base - (96 as u8))
+            } else {
+                let ch2: u8 = kbd_char_for(mk)
+                if ch2 != (0 as u8) {
+                    serial_write_nm("key: ")
+                    serial_putc_nm(ch2)
+                    serial_write_nm("\r\n")
+                    serial_ld_process(ch2)
+                }
+            }
+        }
+        let _unused_ext: bool = ext
+        irq_eoi(vec)
+        return
+    }
+    if vec == (34 as u64) {
+        serial_rx_drain()
+        if serial_ctrlc_take() {
+            let rdr: i64 = serial_reader()
+            if rdr >= (0 as i64) {
+                sig_send(rdr, 2 as u64)
+            }
+        }
+        irq_eoi(vec)
+        return
+    }
+    if vec == (35 as u64) {
+        ata_irq_ack()
+        irq_eoi(vec)
+        return
+    }
+    if vec >= (36 as u64) and vec <= (39 as u64) {
+        if vec == (36 as u64) {
+            g_intx0 += 1
+        } else if vec == (37 as u64) {
+            g_intx1 += 1
+        } else if vec == (38 as u64) {
+            g_intx2 += 1
+        } else {
+            g_intx3 += 1
+        }
+        irq_eoi(vec)
+        return
+    }
+    if vec >= (40 as u64) {
+        g_msi_count += 1
+        irq_eoi(vec)
+        return
+    }
+    if vec < (32 as u64) {
+        // T63: NMI is logged and ignored (spurious NMIs must not
+        // halt the machine; no NMI watchdog is armed).
+        if vec == (2 as u64) {
+            serial_write("[exc] NMI (ignored)\r\n")
+            return
+        }
+        if vec == (14 as u64) and sched_demand_fault_in(regs.err) {
+            return
+        }
+        asm("cli")
+        serial_write("EXCEPTION\r\n")
+        klog_dec("  vec=", vec)
+        klog_hex64("  err=", regs.err)
+        klog_hex64("  rip=", regs.rip)
+        if vec == (14 as u64) {
+            klog_hex64("  cr2=", read_cr2())
+        }
+        if vec == (18 as u64) {
+            serial_write("[exc] machine check (fatal)\r\n")
+        }
+        klog_hex64("  rax=", regs.rax)
+        klog_hex64("  rsp=", regs.rsp)
+        // Recoverable user faults (T8): kill only the faulting thread
+        // and let the GAS swap resume the next runnable one instead
+        // of parking this CPU forever. Kernel-mode faults still halt.
+        if (regs.cs & (3 as u64)) == (3 as u64) and vec != (8 as u64) and g_sched_enabled {
+            // T40: deliver as a signal when a handler is installed
+            // (and not blocked); the handler may exit or fix up.
+            let fsig: u64 = sig_for_fault(vec)
+            let fidx: u64 = sched_current_thread()
+            let fhandler: u64 = sig_handler_of(fidx, fsig)
+            let fblocked: u64 = sig_blocked_get(fidx) & ~(65792 as u64)
+            if fhandler > (1 as u64) and ((fblocked >> (fsig - (1 as u64))) & (1 as u64)) == (0 as u64) {
+                let pm: u64 = sig_pending_get(fidx)
+                sig_pending_set(fidx, pm | ((1 as u64) << (fsig - (1 as u64))))
+                if sig_deliver_interrupt(regs) {
+                    return
+                }
+            }
+            let cpu: u64 = lapic_id()
+            let cur: u64 = sched_current_thread()
+            serial_write("[exc] killing faulting user thread\r\n")
+            volatile_write((sched_cpu_faultkills_base() + cpu * (8 as u64)) as @u64, volatile_read((sched_cpu_faultkills_base() + cpu * (8 as u64)) as @u64) + (1 as u64))
+            volatile_write((sched_exit_stat_base() + cur * (8 as u64)) as @u64, fsig)
+            volatile_write((sched_exit_codes_base() + cur * (8 as u64)) as @u64, (128 as u64) + fsig)
+            sched_mark_current_done()
+            let nxt: i64 = sched_pick_next(cur, cpu)
+            if nxt >= (0 as i64) {
+                sched_request_switch(nxt as u64, cpu)
+            } else {
+                // Nothing runnable: idle instead of parking forever.
+                sched_request_switch(9999 as u64, cpu)
+            }
+            return
+        }
+        serial_write("[halted: exception]\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    irq_eoi(vec)
+}
+
+// --- One-shot install (called from kmain with interrupts off) ----------------
+
+act gs_set_base(addr: u64) -> void {
+    asm("wrmsr" : : "a"(addr as u32), "c"(0xC0000101 as u32), "d"((addr >> (32 as u64)) as u32) : "memory")
+}
+
+view act cpu_install() -> void {
+    volatile_write(sched_stack_bottom(0 as u64) as @u64, stk_magic())
+    gs_set_base(entry_scratch_base() + lapic_id() * (64 as u64))
+    // GDT: 0 null, 1 kcode64 (0x08), 2 kdata64 (0x10),
+    //      3 udata64 (0x18), 4 ucode64 (0x20), 5-6 TSS0 (0x28),
+    //      7-8 TSS1 (0x38), 9-10 TSS2 (0x48), 11-12 TSS3 (0x58).
+    // User data BEFORE user code: SYSRET derives SS from the STAR
+    // field base (SS = base+8, CS = base+16), so data must precede
+    // code in the GDT for sysret to land on valid descriptors (M19).
+    // Per-CPU copies (T24): copy0 (template, BSP) + copies 1..3 for
+    // AP adoption; every TSS descriptor in copy c points at TSS
+    // struct c, so the selector layout is identical on every CPU.
+    gdt_set(0, 0 as u8, 0 as u16)
+    gdt_set(1, 0x9A as u8, 0x0020 as u16)
+    gdt_set(2, 0x92 as u8, 0 as u16)
+    gdt_set(3, 0xF2 as u8, 0 as u16)
+    gdt_set(4, 0xFA as u8, 0x0020 as u16)
+    gdt_set_tss(5, tss_base())
+    gdt_set_tss(7, tss_base() + (104 as u64))
+    gdt_set_tss(9, tss_base() + (208 as u64))
+    gdt_set_tss(11, tss_base() + (312 as u64))
+    mut tc: u64 = 0 as u64
+    loop tc < (4 as u64) {
+        let ts: @Tss = (tss_base() + tc * (104 as u64)) as @Tss
+        ts.rsp0 = boot_stack_top()
+        if tc == (0 as u64) {
+            ts.ist1 = ist_df_top()
+            ts.ist2 = ist_pf_top()
+        } else if tc == (1 as u64) {
+            ts.ist1 = ist_df_top1()
+            ts.ist2 = ist_pf_top1()
+        } else if tc == (2 as u64) {
+            ts.ist1 = ist_df_top2()
+            ts.ist2 = ist_pf_top2()
+        } else {
+            ts.ist1 = ist_df_top3()
+            ts.ist2 = ist_pf_top3()
+        }
+        ts.iopb = 104 as u16
+        tc += 1
+    }
+    gdt_build_copies()
+    let gdtr: DescPtr = DescPtr{ limit: 103 as u16, base: gdt_table_base() }
+    load_gdt(@gdtr)
+    mut sel: u16 = 0x10 as u16
+    asm("mov %w0, %%ds" : : "r"(sel))
+    asm("mov %w0, %%es" : : "r"(sel))
+    asm("mov %w0, %%ss" : : "r"(sel))
+    // Load TR with the TSS selector (entry 5 = 0x28): without ltr the
+    // CPU never reads our TSS, IST switches use a zero TSS, and the
+    // first exception double-faults during delivery (M3 bug).
+    mut task_sel: u16 = 0x28 as u16
+    asm("ltr %w0" : : "r"(task_sel))
+
+    // IDT: all 48 gates interrupt-type; #DF->IST1, #GP/#PF->IST2
+    loop i in 0..48 {
+        idt_set(i, stub_addr(i), 0 as u8)
+    }
+    idt_set(8, stub_addr(8), 1 as u8)
+    idt_set(13, stub_addr(13), 2 as u8)
+    idt_set(14, stub_addr(14), 2 as u8)
+    // Per-CPU IDT copies 1..3 cloned from the template (T64);
+    // APs lidt their own copy via the blob slot.
+    mut idc: u64 = 1 as u64
+    loop idc < (4 as u64) {
+        let dst_c: u64 = idt_table_base() + idc * (4096 as u64)
+        mut bi: u64 = 0 as u64
+        loop bi < (4096 as u64) {
+            volatile_write((dst_c + bi) as @u8, volatile_read((idt_table_base() + bi) as @u8))
+            bi += 1
+        }
+        idc += 1
+    }
+    let idtr: DescPtr = DescPtr{ limit: 4095 as u16, base: idt_table_base() }
+    load_idt(@idtr)
+
+    pic_remap()
+    pit_init()
+    keyboard_init()
+    outb(0x21 as u16, 0xFC as u8)
+    serial_write("[cpu] GDT/IDT/PIC/PIT/KBD installed\r\n")
+}

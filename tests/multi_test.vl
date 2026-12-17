@@ -1,0 +1,111 @@
+// multi_test.vl — concurrent user programs test (ROADMAP M19).
+//
+// Three Velo-compiled user ELFs from disk (user_velo at LBA8 exit 12,
+// user_b at LBA64 exit 21, user_c at LBA128 exit 22) run concurrently
+// as ring-3 scheduler threads 1-3, each in its own address space
+// (M18) on its own kernel stack. Timer preemption timeshares them;
+// the write syscall interleaves their output. The exit syscall marks
+// the thread done and forces a reschedule (int $0x20) instead of
+// halting the kernel. Main (thread 0) verifies all three exit codes.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+extern act sched_stack3() -> u64
+
+mut g_count_main: u64 = 0 as u64
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+act kstack_for(idx: u64) -> u64 {
+    if idx == (1 as u64) {
+        return sched_stack1()
+    }
+    if idx == (2 as u64) {
+        return sched_stack2()
+    }
+    return sched_stack3()
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act load_prog(idx: u64, lba: u32, size_word: u32) -> bool {
+    let size: u64 = elf_size_at(size_word)
+    let cr3: u64 = sched_new_address_space(idx)
+    if cr3 == (0 as u64) {
+        return false
+    }
+    let main_cr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3)
+    let ok: bool = elf_load_at(lba, size)
+    mut loaded: bool = false
+    if ok {
+        sched_setup_thread_ex(idx, elf_entry(), kstack_for(idx), 0 as u64, 0x23 as u64, 0x1B as u64, elf_stack_top())
+        loaded = true
+    }
+    smp_set_cr3(main_cr3)
+    return loaded
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo multi-prog test (M19) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    let ok1: bool = load_prog(1 as u64, 384 as u32, 0 as u32)
+    let ok2: bool = load_prog(2 as u64, 64 as u32, 2 as u32)
+    let ok3: bool = load_prog(3 as u64, 128 as u32, 4 as u32)
+    klog_dec("[multi] loads ok=", bool2u64(ok1 and ok2 and ok3))
+    sched_init(4 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    serial_write("[multi] programs launched\r\n")
+
+    loop {
+        g_count_main += 1
+        if g_count_main % (20000000 as u64) == (0 as u64) {
+            klog_dec("[MAIN] laps=", g_count_main)
+        }
+        if sched_thread_state(1 as u64) == (3 as u64) and sched_thread_state(2 as u64) == (3 as u64) and sched_thread_state(3 as u64) == (3 as u64) {
+            break
+        }
+    }
+    mut all_ok: bool = false
+    if sched_exit_code(1 as u64) == (12 as u64) and sched_exit_code(2 as u64) == (21 as u64) and sched_exit_code(3 as u64) == (22 as u64) {
+        all_ok = true
+    }
+    klog_dec("[multi] all done ok=", bool2u64(all_ok))
+    serial_write("[multi] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

@@ -1,0 +1,243 @@
+// thread_test.vl — dynamic thread lifecycle test (ROADMAP T20, gap 4.3).
+//
+// Exercises sched_create/sched_destroy/sched_reap_done on the single
+// CPU with PMM-backed stacks:
+//   phase 1: create->run->return (trampoline exit) six times; slot 1
+//            must recycle each round, args must arrive intact.
+//   phase 2: three concurrent loopers run to completion (exact
+//            per-thread counters), slots 1/2/3.
+//   phase 3: destroy a blocked (sleeping) thread; slot + stack
+//            reclaimed, sleeper never completes.
+//   phase 4: fill all 7 dynamic slots (8th create must fail),
+//            destroy them all, verify PMM free count returns to the
+//            pre-test baseline (no stack leak) and slot 1 recycles.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+mut g_arg_sum: u64 = 0 as u64
+mut g_worker_count: u64 = 0 as u64
+mut g_c0: u64 = 0 as u64
+mut g_c1: u64 = 0 as u64
+mut g_c2: u64 = 0 as u64
+mut g_sleeper_started: u64 = 0 as u64
+
+// Returns immediately: exit is via the setup trampoline.
+act worker(a: u64) -> void {
+    g_arg_sum += a
+    g_worker_count += 1
+}
+
+// Bounded looper: runs to completion, then returns (trampoline exit).
+act looper(a: u64) -> void {
+    mut n: u64 = 0 as u64
+    loop n < (200000 as u64) {
+        if a == (1000 as u64) {
+            g_c0 += 1
+        } else if a == (2000 as u64) {
+            g_c1 += 1
+        } else {
+            g_c2 += 1
+        }
+        n += 1
+    }
+}
+
+// Blocks forever in re-sleeping (sched_sleep is best-effort: it can
+// return early when nothing else is runnable, hence the loop).
+act sleeper(a: u64) -> void {
+    g_sleeper_started += 1
+    loop {
+        sched_sleep(4000000 as u64)
+    }
+}
+
+act blocker(a: u64) -> void {
+    loop {
+        sched_sleep(4000000 as u64)
+    }
+}
+
+act wait_state(idx: u64, want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (4000 as u64) and done == false {
+        if sched_thread_state(idx) == want {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo thread lifecycle test (T20) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    let baseline: u64 = pmm_free_count()
+    asm("sti")
+    let fw: act(u64) -> void = worker
+    // Phase 1: sequential create/run/exit/recycle on slot 1.
+    mut expect_sum: u64 = 0 as u64
+    mut r: u64 = 0 as u64
+    loop r < (6 as u64) {
+        let id: i64 = sched_create(fw as u64, (100 as u64) + r, 0 as u64)
+        if id != (1 as i64) {
+            ok = false
+            klog_dec("[thread] phase1 id=", id as u64)
+        }
+        expect_sum += (100 as u64) + r
+        if id >= (1 as i64) {
+            if wait_state(id as u64, 3 as u64) == false {
+                ok = false
+            }
+            sched_reap_done()
+            if sched_thread_state(id as u64) != (0 as u64) {
+                ok = false
+            }
+        }
+        r += 1
+    }
+    if g_arg_sum != expect_sum {
+        ok = false
+    }
+    if g_worker_count != (6 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[thread] phase1 ok=", bool2u64(ok))
+    // Phase 2: three concurrent loopers to completion.
+    let fl: act(u64) -> void = looper
+    let id0: i64 = sched_create(fl as u64, 1000 as u64, 0 as u64)
+    let id1: i64 = sched_create(fl as u64, 2000 as u64, 0 as u64)
+    let id2: i64 = sched_create(fl as u64, 3000 as u64, 0 as u64)
+    if id0 != (1 as i64) or id1 != (2 as i64) or id2 != (3 as i64) {
+        ok = false
+    }
+    if id0 >= (1 as i64) and wait_state(id0 as u64, 3 as u64) == false {
+        ok = false
+    }
+    if id1 >= (1 as i64) and wait_state(id1 as u64, 3 as u64) == false {
+        ok = false
+    }
+    if id2 >= (1 as i64) and wait_state(id2 as u64, 3 as u64) == false {
+        ok = false
+    }
+    sched_reap_done()
+    if g_c0 != (200000 as u64) or g_c1 != (200000 as u64) or g_c2 != (200000 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[thread] phase2 ok=", bool2u64(ok))
+    // Phase 3: destroy a blocked thread.
+    let fs: act(u64) -> void = sleeper
+    let ids: i64 = sched_create(fs as u64, 0 as u64, 0 as u64)
+    if ids != (1 as i64) {
+        ok = false
+    }
+    if ids >= (1 as i64) {
+        if wait_state(ids as u64, 2 as u64) == false {
+            ok = false
+        }
+        if sched_destroy(ids as u64) == false {
+            ok = false
+        }
+        sched_sleep(30 as u64)
+        if sched_thread_state(ids as u64) != (0 as u64) {
+            ok = false
+        }
+        if g_sleeper_started != (1 as u64) {
+            ok = false
+        }
+        if pmm_free_count() != baseline {
+            ok = false
+        }
+    }
+    klog_dec("[thread] phase3 ok=", bool2u64(ok))
+    // Phase 4: fill capacity, overflow must fail, destroy all.
+    let fb: act(u64) -> void = blocker
+    mut made: u64 = 0 as u64
+    mut i2: u64 = 0 as u64
+    loop i2 < (7 as u64) {
+        let idc: i64 = sched_create(fb as u64, 0 as u64, 0 as u64)
+        if idc >= (1 as i64) {
+            made += 1
+        }
+        sched_yield()
+        i2 += 1
+    }
+    if made != (7 as u64) {
+        ok = false
+    }
+    if sched_create(fb as u64, 0 as u64, 0 as u64) != (-1 as i64) {
+        ok = false
+    }
+    mut d: u64 = 1 as u64
+    loop d < (8 as u64) {
+        if sched_destroy(d) == false {
+            ok = false
+        }
+        d += 1
+    }
+    sched_reap_done()
+    mut any_left: bool = false
+    mut s2: u64 = 1 as u64
+    loop s2 < (8 as u64) {
+        if sched_thread_state(s2) != (0 as u64) {
+            any_left = true
+        }
+        s2 += 1
+    }
+    if any_left {
+        ok = false
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    // Slot 1 must recycle for a fresh worker.
+    let again: i64 = sched_create(fw as u64, 777 as u64, 0 as u64)
+    if again != (1 as i64) {
+        ok = false
+    }
+    if again >= (1 as i64) {
+        if wait_state(again as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+    }
+    if g_arg_sum != expect_sum + (777 as u64) {
+        ok = false
+    }
+    if g_worker_count != (7 as u64) {
+        ok = false
+    }
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[thread] workers=", g_worker_count)
+    klog_dec("[thread] test ok=", bool2u64(ok))
+    serial_write("[thread] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

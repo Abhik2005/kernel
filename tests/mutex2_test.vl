@@ -1,0 +1,194 @@
+// mutex2_test.vl — mutex hardening test (ROADMAP T23, gap 4.5).
+//
+// Owner tokens (lock word = owner thread+1), violation counting via
+// mutex_violations(), Mesa-free direct checks from main (thread 0,
+// token 1) plus created workers:
+//   P1: non-owner unlock refused (word unchanged, +1 violation).
+//   P2: recursive lock + recursive try_lock refused (+2), no hang.
+//   P3: unlock of a free lock refused (+1).
+//   P4: try_lock_timeout expires against a sleeping holder, then
+//       succeeds immediately once free (no violations added).
+//   P5: IRQ-safe variant clears/restores IF around the hold.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/mutex.vl"
+use "../src/drivers/apic.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+mut g_lock: u64 = 0 as u64
+mut g_worker_unlock_ok: u64 = 0 as u64
+mut g_held: u64 = 0 as u64
+
+act nonowner_unlocker(a: u64) -> void {
+    let r: bool = mutex_unlock(@g_lock)
+    g_worker_unlock_ok = bool2u64(r)
+}
+
+act holder(a: u64) -> void {
+    mutex_lock(@g_lock)
+    g_held = 1 as u64
+    sched_sleep(300 as u64)
+    mutex_unlock(@g_lock)
+    g_held = 0 as u64
+}
+
+act wait_state(idx: u64, want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (4000 as u64) and done == false {
+        if sched_thread_state(idx) == want {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act read_flags() -> u64 {
+    mut fl: u64 = 0 as u64
+    asm("pushfq; pop %0" : "=r"(fl))
+    return fl
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo mutex hardening test (T23) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    asm("sti")
+    let v0: u64 = mutex_violations()
+    // P1: unlock by non-owner is refused; main's hold survives.
+    mutex_lock(@g_lock)
+    let fu: act(u64) -> void = nonowner_unlocker
+    let idu: i64 = sched_create(fu as u64, 0 as u64, 0 as u64)
+    if idu != (1 as i64) {
+        ok = false
+    }
+    if idu >= (1 as i64) {
+        if wait_state(idu as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+    }
+    if g_worker_unlock_ok != (0 as u64) {
+        ok = false
+    }
+    if volatile_read(@g_lock) != (1 as u64) {
+        ok = false
+    }
+    if mutex_violations() != v0 + (1 as u64) {
+        ok = false
+    }
+    if mutex_unlock(@g_lock) == false {
+        ok = false
+    }
+    if volatile_read(@g_lock) != (0 as u64) {
+        ok = false
+    }
+    klog_dec("[mutex2] phase1 ok=", bool2u64(ok))
+    // P2: recursive lock and recursive try_lock both refused.
+    mutex_lock(@g_lock)
+    mutex_lock(@g_lock)
+    if volatile_read(@g_lock) != (1 as u64) {
+        ok = false
+    }
+    if mutex_try_lock(@g_lock) {
+        ok = false
+    }
+    if mutex_violations() != v0 + (3 as u64) {
+        ok = false
+    }
+    if mutex_unlock(@g_lock) == false {
+        ok = false
+    }
+    klog_dec("[mutex2] phase2 ok=", bool2u64(ok))
+    // P3: unlock of a free lock refused.
+    if mutex_unlock(@g_lock) {
+        ok = false
+    }
+    if mutex_violations() != v0 + (4 as u64) {
+        ok = false
+    }
+    if volatile_read(@g_lock) != (0 as u64) {
+        ok = false
+    }
+    klog_dec("[mutex2] phase3 ok=", bool2u64(ok))
+    // P4: try-lock timeout against a sleeping holder, then success.
+    let fh: act(u64) -> void = holder
+    let idh: i64 = sched_create(fh as u64, 0 as u64, 0 as u64)
+    if idh != (1 as i64) {
+        ok = false
+    }
+    mut hpoll: u64 = 0 as u64
+    loop hpoll < (4000 as u64) and g_held == (0 as u64) {
+        sched_sleep(10 as u64)
+        hpoll += 1
+    }
+    if g_held != (1 as u64) {
+        ok = false
+    }
+    let t0: u64 = volatile_read(sched_tick_ptr(0 as u64))
+    let got: bool = mutex_try_lock_timeout(@g_lock, 25 as u64)
+    let delta: u64 = volatile_read(sched_tick_ptr(0 as u64)) - t0
+    if got {
+        ok = false
+    }
+    if delta < (25 as u64) or delta >= (300 as u64) {
+        ok = false
+    }
+    if mutex_violations() != v0 + (4 as u64) {
+        ok = false
+    }
+    if idh >= (1 as i64) {
+        if wait_state(idh as u64, 3 as u64) == false {
+            ok = false
+        }
+        sched_reap_done()
+    }
+    if mutex_try_lock_timeout(@g_lock, 10 as u64) == false {
+        ok = false
+    }
+    if mutex_unlock(@g_lock) == false {
+        ok = false
+    }
+    klog_dec("[mutex2] phase4 ok=", bool2u64(ok))
+    // P5: IRQ-safe variant clears IF inside, restores after.
+    let fl: u64 = mutex_lock_irq(@g_lock)
+    if ((fl >> (9 as u64)) & (1 as u64)) != (1 as u64) {
+        ok = false
+    }
+    if ((read_flags() >> (9 as u64)) & (1 as u64)) != (0 as u64) {
+        ok = false
+    }
+    if volatile_read(@g_lock) != (1 as u64) {
+        ok = false
+    }
+    if mutex_unlock_irq(@g_lock, fl) == false {
+        ok = false
+    }
+    if ((read_flags() >> (9 as u64)) & (1 as u64)) != (1 as u64) {
+        ok = false
+    }
+    if mutex_violations() != v0 + (4 as u64) {
+        ok = false
+    }
+    klog_dec("[mutex2] test ok=", bool2u64(ok))
+    serial_write("[mutex2] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

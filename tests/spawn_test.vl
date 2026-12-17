@@ -1,0 +1,48 @@
+// spawn_test.vl — spawn-from-userland test (ROADMAP T54).
+//
+// Launches USER_N.ELF (tests/user_spawn.vl, LBA896) via the
+// kernel launcher; the user program itself spawns USER_B and
+// USER_A by name through syscall 31 and collects their exit
+// statuses with waitpid. Kernel verifies the outer exit 130.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo spawn test (T54) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    if vfs_init() == false {
+        ok = false
+    }
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    let st: i64 = launcher_exec_wait("USER_N.ELF", "USER_N.ELF", "", 0 as u64)
+    let okst: bool = st >= (0 as i64) and ((st as u64) >> (8 as u64)) == (130 as u64)
+    klog_dec("[spawn] USER_N status=", st as u64)
+    klog_dec("[spawn] test ok=", bool2u64(ok and okst))
+    serial_write("[spawn] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

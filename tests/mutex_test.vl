@@ -1,0 +1,89 @@
+// mutex_test.vl — mutex stress test (ROADMAP M15).
+//
+// Three kernel threads (main, A, B — single CPU, preemptive
+// scheduling) each increment one shared counter 20000 times under
+// the M15 mutex. Timer preemption lands inside critical sections
+// and waiters sched_yield(), so lost updates would show up as a
+// final counter != 60000. Workers then block in sched_sleep loops;
+// main verifies the exact total and halts.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/mm/mutex.vl"
+
+extern act sched_stack1() -> u64
+extern act sched_stack2() -> u64
+
+mut g_lock: u64 = 0 as u64
+mut g_shared: u64 = 0 as u64
+mut g_done: u64 = 0 as u64
+
+act worker(tag: string) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (20000 as u64) {
+        mutex_lock(@g_lock)
+        g_shared += 1
+        mutex_unlock(@g_lock)
+        i += 1
+    }
+    mutex_lock(@g_lock)
+    g_done += 1
+    mutex_unlock(@g_lock)
+    serial_write(tag)
+    serial_write(" done\r\n")
+    loop {
+        sched_sleep(100000 as u64)
+    }
+}
+
+act thread_a() -> void {
+    worker("[mutex] thread A")
+}
+
+act thread_b() -> void {
+    worker("[mutex] thread B")
+}
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo mutex test (M15) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    if apic_enable() == false {
+        serial_write("[apic] using legacy PIC path\r\n")
+    }
+    let fa: act() -> void = thread_a
+    sched_setup_thread(1 as u64, fa as u64, sched_stack1(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    let fb: act() -> void = thread_b
+    sched_setup_thread(2 as u64, fb as u64, sched_stack2(), 0 as u64, 0x08 as u64, 0x10 as u64)
+    sched_init(3 as u64)
+    asm("sti")
+
+    mut i: u64 = 0 as u64
+    loop i < (20000 as u64) {
+        mutex_lock(@g_lock)
+        g_shared += 1
+        mutex_unlock(@g_lock)
+        i += 1
+    }
+    serial_write("[mutex] main increments done\r\n")
+    loop volatile_read(@g_done) < (2 as u64) {
+        sched_yield()
+    }
+    klog_dec("[mutex] final counter=", volatile_read(@g_shared))
+    klog_dec("[mutex] ok=", bool2u64(volatile_read(@g_shared) == (60000 as u64)))
+    serial_write("[mutex] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

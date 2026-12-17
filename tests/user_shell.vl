@@ -1,0 +1,546 @@
+// user_shell.vl — interactive shell (init's child) (ROADMAP T54-shell).
+//
+// Prompt "velo> " on fd 1; reads cooked lines from fd 0.
+// Commands: help, ls, cat NAME, run NAME, echo TEXT, exit,
+// jobs, wait. Supports: `echo TEXT > FILE`, `cat > FILE`
+// (stdin until empty line), pipelines `a | b` (2-3 stages;
+// stages are builtins or external programs via spawn), and
+// background `cmd &` with jobs/wait tracking. Exits 0 on
+// `exit` (or EOF after many empty reads).
+use "userlib.vl"
+
+mut g_bg0: u64 = 0 as u64
+mut g_bg1: u64 = 0 as u64
+mut g_bg2: u64 = 0 as u64
+mut g_bg3: u64 = 0 as u64
+
+act put_u64(v: u64) -> void {
+    mut buf: [20]u8
+    mut n: i32 = 0
+    mut x: u64 = v
+    if x == (0 as u64) {
+        user_puts("0")
+        return
+    }
+    loop x > (0 as u64) {
+        buf[n] = (48 as u8) + ((x % (10 as u64)) as u8)
+        n += 1
+        x = x / (10 as u64)
+    }
+    mut out: [20]u8
+    mut i: i32 = 0
+    loop i < n {
+        out[i] = buf[n - (1 as i32) - i]
+        i += 1
+    }
+    sys_write_ptr(@out[0], n as u64)
+}
+
+act tok_eq(line: @u8, start: u64, tok: string) -> bool {
+    mut i: u64 = 0 as u64
+    loop tok[i as i32] != (0 as u8) {
+        if volatile_read((line + start + i) as @u8) != tok[i as i32] {
+            return false
+        }
+        i += 1
+    }
+    let c: u8 = volatile_read((line + start + i) as @u8)
+    return c == (32 as u8) or c == (10 as u8) or c == (0 as u8)
+}
+
+act read_line(buf: @u8, max: u64) -> u64 {
+    mut n: u64 = 0 as u64
+    mut tries: u64 = 0 as u64
+    loop tries < (60000 as u64) and n == (0 as u64) {
+        n = sys_read(0 as i64, buf, max)
+        if n == (0 as u64) {
+            sys_yield()
+        }
+        tries += 1
+    }
+    return n
+}
+
+act name_len_at(line: @u8, at: u64) -> u64 {
+    mut nl: u64 = 0 as u64
+    loop volatile_read((line + at + nl) as @u8) != (0 as u8) and volatile_read((line + at + nl) as @u8) != (10 as u8) and volatile_read((line + at + nl) as @u8) != (32 as u8) and nl < (23 as u64) {
+        nl += 1
+    }
+    return nl
+}
+
+act cmd_cat(name_at: u64) -> void {
+    mut nl: u64 = 0 as u64
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and nl < (23 as u64) {
+        nl += 1
+    }
+    let fd: i64 = sys_open(name_at as @u8 as string, nl)
+    if fd < (0 as i64) {
+        user_puts("cat: no such file\n")
+        return
+    }
+    mut buf: [128]u8
+    mut total: u64 = 0 as u64
+    let n: u64 = sys_read(fd, @buf[0], 127 as u64)
+    if n > (0 as u64) {
+        sys_write_ptr(@buf[0], n)
+        total += n
+    }
+    if total == (0 as u64) {
+        user_puts("(empty)\n")
+    }
+    sys_close(fd)
+}
+
+act spawn_wait(name_at: u64) -> u64 {
+    mut nl: u64 = 0 as u64
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (23 as u64) {
+        nl += 1
+    }
+    let pid: u64 = sys_spawn(name_at as @u8 as string, nl)
+    if pid == ((0 as u64) - (1 as u64)) {
+        return 127 as u64
+    }
+    mut stbuf: [1]u64
+    let w: u64 = sys_waitpid(pid, @stbuf[0], 0 as u64)
+    if w == ((0 as u64) - (1 as u64)) {
+        return 127 as u64
+    }
+    if (stbuf[0] & (127 as u64)) != (0 as u64) {
+        return (128 as u64) + (stbuf[0] & (127 as u64))
+    }
+    return (stbuf[0] >> (8 as u64)) & (255 as u64)
+}
+
+act cmd_run(name_at: u64) -> u64 {
+    mut nl: u64 = 0 as u64
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (23 as u64) {
+        nl += 1
+    }
+    let pid: u64 = sys_spawn(name_at as @u8 as string, nl)
+    if pid == ((0 as u64) - (1 as u64)) {
+        user_puts("run: cannot spawn\n")
+        return 127 as u64
+    }
+    mut stbuf: [1]u64
+    let w: u64 = sys_waitpid(pid, @stbuf[0], 0 as u64)
+    if w == ((0 as u64) - (1 as u64)) {
+        user_puts("run: wait failed\n")
+        return 127 as u64
+    }
+    if (stbuf[0] & (127 as u64)) != (0 as u64) {
+        user_puts("exit signal ")
+        put_u64(stbuf[0] & (255 as u64))
+        user_puts("\n")
+        return (128 as u64) + (stbuf[0] & (127 as u64))
+    }
+    user_puts("exit ")
+    put_u64((stbuf[0] >> (8 as u64)) & (255 as u64))
+    user_puts("\n")
+    return (stbuf[0] >> (8 as u64)) & (255 as u64)
+}
+
+act cmd_ls() -> void {
+    mut dent: [512]u8
+    let dn: u64 = sys_getdents(@dent[0], 512 as u64)
+    if dn > (0 as u64) {
+        sys_write_ptr(@dent[0], dn)
+    } else {
+        user_puts("(empty dir)\n")
+    }
+}
+
+act cmd_jobs() -> void {
+    mut stbuf: [1]u64
+    mut pids: [4]u64
+    pids[0] = g_bg0
+    pids[1] = g_bg1
+    pids[2] = g_bg2
+    pids[3] = g_bg3
+    mut i: i32 = 0
+    mut any: bool = false
+    loop i < (4 as i32) {
+        if pids[i] != (0 as u64) {
+            any = true
+            let w: u64 = sys_waitpid(pids[i], @stbuf[0], 0 as u64)
+            user_puts("[bg] pid=")
+            put_u64(pids[i])
+            if w == pids[i] {
+                user_puts(" done exit ")
+                put_u64((stbuf[0] >> (8 as u64)) & (255 as u64))
+                user_puts("\n")
+                if i == (0 as i32) {
+                    g_bg0 = 0 as u64
+                } else if i == (1 as i32) {
+                    g_bg1 = 0 as u64
+                } else if i == (2 as i32) {
+                    g_bg2 = 0 as u64
+                } else {
+                    g_bg3 = 0 as u64
+                }
+            } else {
+                user_puts(" running\n")
+            }
+        }
+        i += 1
+    }
+    if any == false {
+        user_puts("(no bg jobs)\n")
+    }
+}
+
+act cmd_wait_all() -> void {
+    mut stbuf: [1]u64
+    mut guard: u64 = 0 as u64
+    loop guard < (100 as u64) {
+        let w: u64 = sys_waitpid((0 as u64) - (1 as u64), @stbuf[0], 0 as u64)
+        if w == ((0 as u64) - (1 as u64)) {
+            guard = 100 as u64
+        }
+        guard += 1
+    }
+    user_puts("wait done\n")
+}
+
+act bg_store(pid: u64) -> bool {
+    if g_bg0 == (0 as u64) {
+        g_bg0 = pid
+        return true
+    }
+    if g_bg1 == (0 as u64) {
+        g_bg1 = pid
+        return true
+    }
+    if g_bg2 == (0 as u64) {
+        g_bg2 = pid
+        return true
+    }
+    if g_bg3 == (0 as u64) {
+        g_bg3 = pid
+        return true
+    }
+    return false
+}
+
+// Pipeline stage executor (child process; never returns).
+act run_stage(line: @u8, start: u64, len: u64) -> void {
+    if tok_eq(line, start, "echo") {
+        mut s: u64 = start + (4 as u64)
+        if s < start + len and volatile_read((line + s) as @u8) == (32 as u8) {
+            s += 1
+        }
+        if s < start + len {
+            sys_write_ptr(line + s, (start + len) - s)
+        }
+        user_puts("\n")
+        sys_exit(0 as u64)
+    }
+    if tok_eq(line, start, "cat") {
+        if len <= (3 as u64) {
+            // Pipeline cat: stdin is a pipe; sys_read blocks in
+            // the kernel until data or EOF (writers==0), so a
+            // raw loop sees EOF immediately (read_line's no-data
+            // retry spin takes minutes to notice EOF).
+            mut buf: [128]u8
+            mut done: bool = false
+            loop done == false {
+                let m: u64 = sys_read(0 as i64, @buf[0], 127 as u64)
+                if m == (0 as u64) {
+                    done = true
+                } else {
+                    sys_write_ptr(@buf[0], m)
+                }
+            }
+            sys_exit(0 as u64)
+        }
+        let na: u64 = (line as u64) + start + (4 as u64)
+        cmd_cat(na)
+        sys_exit(0 as u64)
+    }
+    if tok_eq(line, start, "ls") {
+        cmd_ls()
+        sys_exit(0 as u64)
+    }
+    if tok_eq(line, start, "help") {
+        user_puts("commands: help ls cat NAME run NAME echo TEXT exit\n")
+        sys_exit(0 as u64)
+    }
+    if tok_eq(line, start, "run") {
+        let na2: u64 = (line as u64) + start + (4 as u64)
+        let code: u64 = spawn_wait(na2)
+        sys_exit(code)
+    }
+    // External program: the whole stage text is the name.
+    let code2: u64 = spawn_wait((line as u64) + start)
+    sys_exit(code2)
+}
+
+act find_byte(line: @u8, n: u64, ch: u8) -> i64 {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        if volatile_read((line + i) as @u8) == ch {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1 as i64
+}
+
+act do_pipeline(line: @u8, n: u64) -> void {
+    mut starts: [3]u64
+    mut lens: [3]u64
+    mut count: u64 = 0 as u64
+    mut s: u64 = 0 as u64
+    mut e: u64 = 0 as u64
+    loop e <= n {
+        if e == n or volatile_read((line + e) as @u8) == (124 as u8) {
+            mut a: u64 = s
+            mut b: u64 = e
+            loop a < b and volatile_read((line + a) as @u8) == (32 as u8) {
+                a += 1
+            }
+            loop b > a and (volatile_read((line + b - (1 as u64)) as @u8) == (32 as u8) or volatile_read((line + b - (1 as u64)) as @u8) == (10 as u8)) {
+                b -= 1
+            }
+            if count < (3 as u64) {
+                starts[count as i32] = a
+                lens[count as i32] = b - a
+                count += 1
+            }
+            s = e + (1 as u64)
+        }
+        e += 1
+    }
+    if count < (2 as u64) {
+        user_puts("bad pipeline\n")
+        return
+    }
+    mut pfds: [8]u32
+    mut npipes: u64 = count - (1 as u64)
+    mut pi: u64 = 0 as u64
+    loop pi < npipes {
+        let pb: @u32 = @pfds[0]
+        let base: @u32 = (((pb as u64) + pi * (16 as u64))) as @u32
+        if sys_pipe2(base) != (0 as u64) {
+            user_puts("pipe failed\n")
+            return
+        }
+        pi += 1
+    }
+    mut pids: [3]u64
+    mut i: u64 = 0 as u64
+    loop i < count {
+        let pid: u64 = sys_fork()
+        if pid == (0 as u64) {
+            if i > (0 as u64) {
+                sys_dup2(pfds[(i - (1 as u64)) * (2 as u64)] as u64, 0 as u64)
+            }
+            if i < count - (1 as u64) {
+                sys_dup2(pfds[i * (2 as u64) + (1 as u64)] as u64, 1 as u64)
+            }
+            mut c: u64 = 0 as u64
+            loop c < npipes * (2 as u64) {
+                sys_close(pfds[c as i32] as u64 as i64)
+                c += 1
+            }
+            run_stage(line, starts[i as i32], lens[i as i32])
+            sys_exit(127 as u64)
+        }
+        pids[i as i32] = pid
+        i += 1
+    }
+    mut c2: u64 = 0 as u64
+    loop c2 < npipes * (2 as u64) {
+        sys_close(pfds[c2 as i32] as u64 as i64)
+        c2 += 1
+    }
+    mut last_st: u64 = 0 as u64
+    mut wi: u64 = 0 as u64
+    loop wi < count {
+        mut stbuf: [1]u64
+        sys_waitpid(pids[wi as i32], @stbuf[0], 0 as u64)
+        if wi == count - (1 as u64) {
+            last_st = stbuf[0]
+        }
+        wi += 1
+    }
+    if (last_st & (127 as u64)) != (0 as u64) {
+        user_puts("exit signal ")
+        put_u64(last_st & (255 as u64))
+        user_puts("\n")
+    } else {
+        user_puts("exit ")
+        put_u64((last_st >> (8 as u64)) & (255 as u64))
+        user_puts("\n")
+    }
+}
+
+act find_gt(line: @u8, n: u64) -> i64 {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        if volatile_read((line + i) as @u8) == (62 as u8) {
+            return i as i64
+        }
+        i += 1
+    }
+    return -1 as i64
+}
+
+act redir_name(line: @u8, gt: u64, n: u64, out_at: @u64) -> u64 {
+    mut t: u64 = gt + (1 as u64)
+    loop t < n and volatile_read((line + t) as @u8) == (32 as u8) {
+        t += 1
+    }
+    volatile_write(out_at, t)
+    mut len: u64 = 0 as u64
+    loop t + len < n {
+        let c: u8 = volatile_read((line + t + len) as @u8)
+        if c == (10 as u8) or c == (32 as u8) or c == (0 as u8) {
+            t = n
+        } else {
+            len += 1
+        }
+    }
+    return len
+}
+
+act do_echo_redir(line: @u8, gt: u64, n: u64) -> void {
+    mut at: [1]u64
+    let nl: u64 = redir_name(line, gt, n, @at[0])
+    let fd: i64 = sys_creat(line + at[0], nl)
+    if fd < (0 as i64) {
+        user_puts("redirect: creat failed\n")
+        return
+    }
+    mut s: u64 = 4 as u64
+    if volatile_read((line + s) as @u8) == (32 as u8) {
+        s += 1
+    }
+    mut e: u64 = gt
+    loop e > s and volatile_read((line + e - (1 as u64)) as @u8) == (32 as u8) {
+        e -= 1
+    }
+    mut total: u64 = 0 as u64
+    if e > s {
+        let sp: @u8 = line + s
+        sys_gen(10 as u64, fd as u64, sp as u64, e - s)
+        total += e - s
+    }
+    mut nl2: [1]u8
+    nl2[0] = 10 as u8
+    let nlp: @u8 = @nl2[0]
+    sys_gen(10 as u64, fd as u64, nlp as u64, 1 as u64)
+    total += 1
+    sys_ftruncate(fd, total)
+    sys_close(fd)
+}
+
+act do_cat_redir(line: @u8, gt: u64, n: u64) -> void {
+    mut at: [1]u64
+    let nl: u64 = redir_name(line, gt, n, @at[0])
+    let fd: i64 = sys_creat(line + at[0], nl)
+    if fd < (0 as i64) {
+        user_puts("redirect: creat failed\n")
+        return
+    }
+    mut buf: [128]u8
+    mut total: u64 = 0 as u64
+    mut done: bool = false
+    loop done == false {
+        let m: u64 = read_line(@buf[0], 127 as u64)
+        if m <= (1 as u64) {
+            done = true
+        } else {
+            let bp2: @u8 = @buf[0]
+            sys_gen(10 as u64, fd as u64, bp2 as u64, m)
+            total += m
+        }
+    }
+    sys_ftruncate(fd, total)
+    sys_close(fd)
+}
+
+act exec_simple(line: @u8, n: u64) -> u64 {
+    mut rc: u64 = 0 as u64
+    if tok_eq(line, 0 as u64, "exit") {
+        user_puts("bye\n")
+        sys_exit(0 as u64)
+    } else if tok_eq(line, 0 as u64, "help") {
+        user_puts("commands: help ls cat NAME run NAME echo TEXT exit | jobs wait\n")
+    } else if tok_eq(line, 0 as u64, "ls") {
+        cmd_ls()
+    } else if tok_eq(line, 0 as u64, "cat") {
+        let lp0: @u8 = line
+        cmd_cat((lp0 as u64) + (4 as u64))
+    } else if tok_eq(line, 0 as u64, "run") {
+        let lp1: @u8 = line
+        rc = cmd_run((lp1 as u64) + (4 as u64))
+    } else if tok_eq(line, 0 as u64, "jobs") {
+        cmd_jobs()
+    } else if tok_eq(line, 0 as u64, "wait") {
+        cmd_wait_all()
+    } else if tok_eq(line, 0 as u64, "echo") {
+        mut s: u64 = 4 as u64
+        if volatile_read((line + s) as @u8) == (32 as u8) {
+            s += 1
+        }
+        sys_write_ptr(line + s, n - s)
+    } else if n > (1 as u64) {
+        user_puts("unknown command (try 'help')\n")
+    }
+    return rc
+}
+
+act _start() -> void {
+    mut line: [128]u8
+    sys_gen(12 as u64, 1 as u64, 1 as u64, 0 as u64)
+    user_puts("Velo shell (type 'help')\n")
+    loop {
+        user_puts("velo> ")
+        let n: u64 = read_line(@line[0], 127 as u64)
+        if n == (0 as u64) {
+            sys_exit(0 as u64)
+        }
+        let pipe_i: i64 = find_byte(@line[0], n, 124 as u8)
+        let gt_i: i64 = find_gt(@line[0], n)
+        if pipe_i >= (0 as i64) {
+            do_pipeline(@line[0], n)
+        } else if gt_i >= (0 as i64) and tok_eq(@line[0], 0 as u64, "echo") {
+            do_echo_redir(@line[0], gt_i as u64, n)
+        } else if gt_i >= (0 as i64) and tok_eq(@line[0], 0 as u64, "cat") {
+            do_cat_redir(@line[0], gt_i as u64, n)
+        } else if gt_i >= (0 as i64) {
+            user_puts("unsupported redirect\n")
+        } else {
+            // Background suffix '&' (before the newline).
+            let lp4: @u8 = @line[0]
+            let lba4: u64 = lp4 as u64
+            mut e: u64 = n
+            if e > (0 as u64) and volatile_read((lba4 + e - (1 as u64)) as @u8) == (10 as u8) {
+                e -= 1
+            }
+            if e > (0 as u64) and volatile_read((lba4 + e - (1 as u64)) as @u8) == (38 as u8) {
+                e -= 1
+                loop e > (0 as u64) and volatile_read((lba4 + e - (1 as u64)) as @u8) == (32 as u8) {
+                    e -= 1
+                }
+                let pid: u64 = sys_fork()
+                if pid == (0 as u64) {
+                    sys_exit(exec_simple(@line[0], e))
+                } else if pid == ((0 as u64) - (1 as u64)) {
+                    user_puts("bg: fork failed\n")
+                } else if bg_store(pid) == false {
+                    user_puts("bg: table full\n")
+                    mut stmp: [1]u64
+                    sys_waitpid(pid, @stmp[0], 0 as u64)
+                } else {
+                    user_puts("[bg] pid=")
+                    put_u64(pid)
+                    user_puts("\n")
+                }
+            } else {
+                exec_simple(@line[0], n)
+            }
+        }
+    }
+}

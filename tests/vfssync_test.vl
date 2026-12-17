@@ -1,0 +1,164 @@
+// vfssync_test.vl — crash-consistency test (ROADMAP T33, gaps 6.3/6.4).
+//
+// Mount verifies the superblock FNV checksum (disk rebuilt by
+// make_disk with sealed sb+entries). A file written and fsynced
+// survives cache invalidation + remount. Corrupting one data byte
+// via raw ATA (then invalidating the cache) makes the next open
+// fail the data checksum; restoring the byte makes it open again.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+use "../src/drivers/ata.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act fill_pat(dst: u64, n: u64, seed: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, ((i * (3 as u64) + seed) % (256 as u64)) as u8)
+        i += 1
+    }
+}
+
+act check_pat(dst: u64, n: u64, seed: u64) -> bool {
+    mut good: bool = true
+    mut i: u64 = 0 as u64
+    loop i < n {
+        if volatile_read((dst + i) as @u8) != (((i * (3 as u64) + seed) % (256 as u64)) as u8) {
+            good = false
+        }
+        i += 1
+    }
+    return good
+}
+
+// Find a file's start LBA by reading the directory sector raw.
+act find_start_lba(want: string, scratch: u64) -> u64 {
+    mut wlen: i32 = 0
+    loop wlen < 24 and want[wlen] != (0 as u8) {
+        wlen += 1
+    }
+    mut idx: u64 = 0 as u64
+    loop idx < (32 as u64) {
+        let base: u64 = scratch + idx * (64 as u64)
+        mut match: bool = true
+        mut wi: i32 = 0
+        loop wi < wlen {
+            if volatile_read((base + (wi as u64)) as @u8) != want[wi] {
+                match = false
+            }
+            wi += 1
+        }
+        if match and volatile_read((base + (wlen as u64)) as @u8) != (0 as u8) {
+            match = false
+        }
+        if match {
+            return volatile_read((base + (24 as u64)) as @u32) as u64
+        }
+        idx += 1
+    }
+    return 0 as u64
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS sync test (T33) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = vfs_init()
+    heap_init()
+    let bp: u64 = heap_alloc(2048 as u64)
+    if bp == (0 as u64) {
+        ok = false
+    }
+    // Create + write + fsync a file, then remount and re-read it.
+    let fd: i64 = vfs_create("SYNC.TXT", 512 as u32)
+    klog_dec("[vfssync] dbg fd=", fd as u64)
+    if fd < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 512 as u64, 55 as u64)
+    if fd >= (0 as i64) {
+        klog_dec("[vfssync] dbg wr=", vfs_write(fd, bp, 512 as u32) as u64)
+    }
+    if fd >= (0 as i64) {
+        klog_dec("[vfssync] dbg fsync=", bool2u64(vfs_fsync(fd)))
+    }
+    if fd >= (0 as i64) {
+        vfs_close(fd)
+    }
+    if vfs_init() == false {
+        ok = false
+    }
+    let fd2: i64 = vfs_open("SYNC.TXT")
+    klog_dec("[vfssync] dbg fd2=", fd2 as u64)
+    if fd2 < (0 as i64) {
+        ok = false
+    }
+    if fd2 >= (0 as i64) {
+        let got: u32 = vfs_read(fd2, bp, 512 as u32)
+        if got != (512 as u32) or check_pat(bp, 512 as u64, 55 as u64) == false {
+            ok = false
+        }
+        vfs_close(fd2)
+    }
+    klog_dec("[vfssync] fsync ok=", bool2u64(ok))
+    // Corrupt one data byte on disk: open must fail the data csum.
+    let dirbuf: u64 = heap_alloc(2048 as u64)
+    if ata_read_bytes(21 as u32, dirbuf, 2048 as u32) == false {
+        ok = false
+    }
+    let slba: u64 = find_start_lba("SYNC.TXT", dirbuf)
+    klog_dec("[vfssync] dbg slba=", slba)
+    if slba == (0 as u64) {
+        ok = false
+    }
+    let secbuf: u64 = heap_alloc(512 as u64)
+    if ata_read_bytes(slba as u32, secbuf, 512 as u32) == false {
+        ok = false
+    }
+    let orig: u8 = volatile_read(secbuf as @u8)
+    volatile_write(secbuf as @u8, orig ^ (255 as u8))
+    if ata_write_bytes(slba as u32, secbuf, 512 as u32) == false {
+        ok = false
+    }
+    vfs_invalidate_cache()
+    let corrupt_fd: i64 = vfs_open("SYNC.TXT")
+    klog_dec("[vfssync] dbg corrupt-open=", corrupt_fd as u64)
+    if corrupt_fd != (-1 as i64) {
+        ok = false
+    }
+    // Restore the byte: open + content verify again.
+    volatile_write(secbuf as @u8, orig)
+    if ata_write_bytes(slba as u32, secbuf, 512 as u32) == false {
+        ok = false
+    }
+    vfs_invalidate_cache()
+    let fd3: i64 = vfs_open("SYNC.TXT")
+    klog_dec("[vfssync] dbg fd3=", fd3 as u64)
+    if fd3 < (0 as i64) {
+        ok = false
+    }
+    if fd3 >= (0 as i64) {
+        let got3: u32 = vfs_read(fd3, bp, 512 as u32)
+        if got3 != (512 as u32) or check_pat(bp, 512 as u64, 55 as u64) == false {
+            ok = false
+        }
+        vfs_close(fd3)
+    }
+    klog_dec("[vfssync] csum ok=", bool2u64(ok))
+    klog_dec("[vfssync] test ok=", bool2u64(ok))
+    serial_write("[vfssync] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

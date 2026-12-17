@@ -1,0 +1,218 @@
+// stack_test.vl — user stack size + guard test (ROADMAP T28, gap 7.4).
+//
+// Phase 1: elfload places an 8-page randomized stack (T27 window)
+//   for user_velo; the test walks the AS page tables to prove the
+//   bottom/middle/top pages are present, the page below the stack
+//   (guard) is not, and writes/reads back through the span. The
+//   program then runs and exits 12 on its randomized stack.
+// Phase 2: a hand-launched ring-3 overflow program writes below
+//   its 8-page stack bottom into the guard region; only that
+//   thread is killed (fault-kill counter +1), main survives, and
+//   reaping its AS restores the PMM baseline exactly.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vmm.vl"
+use "../src/mm/elfload.vl"
+use "../src/drivers/apic.vl"
+use "../src/arch/x86_64/syscall.vl"
+
+extern act syscall_entry() -> void
+extern act syscall_setup(entry: u64) -> void
+extern act sched_stack1() -> u64
+extern act user_overflow_entry() -> void
+extern act user_overflow_end() -> void
+
+
+// Syscall dispatch is canonical now (src/arch/x86_64/syscall.vl, T37).
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act smp_set_cr3(v: u64) -> void {
+    asm("mov %0, %%cr3" : : "r"(v) : "memory")
+}
+
+// Raw leaf PTE for va in root's tables (0 = not present at any level).
+act pte_of(root: u64, va: u64) -> u64 {
+    let e4: u64 = vmm_tab_read(root, (va >> (39 as u64)) & (511 as u64))
+    if (e4 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    let e2: u64 = vmm_tab_read(e4 & vmm_phys_mask(), (va >> (30 as u64)) & (511 as u64))
+    if (e2 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    if (e2 & (128 as u64)) != (0 as u64) {
+        return e2
+    }
+    let e3: u64 = vmm_tab_read(e2 & vmm_phys_mask(), (va >> (21 as u64)) & (511 as u64))
+    if (e3 & (1 as u64)) == (0 as u64) {
+        return 0 as u64
+    }
+    if (e3 & (128 as u64)) != (0 as u64) {
+        return e3
+    }
+    return vmm_tab_read(e3 & vmm_phys_mask(), (va >> (12 as u64)) & (511 as u64))
+}
+
+act elf_size_at(word_idx: u32) -> u64 {
+    let lo: u64 = ata_read_word(2 as u32, word_idx) as u64
+    let hi: u64 = ata_read_word(2 as u32, word_idx + (1 as u32)) as u64
+    return lo | (hi << (16 as u64))
+}
+
+act wait_done(want: u64) -> bool {
+    mut g: u64 = 0 as u64
+    mut done: bool = false
+    loop g < (6000 as u64) and done == false {
+        if sched_thread_state(want) == (3 as u64) {
+            done = true
+        }
+        if done == false {
+            sched_sleep(10 as u64)
+        }
+        g += 1
+    }
+    return done
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo stack guard test (T28) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    let baseline: u64 = pmm_free_count()
+    // Phase 1: elfload places an 8-page stack; verify span + guard.
+    let cr3a: u64 = sched_new_address_space(1 as u64)
+    if cr3a == (0 as u64) {
+        ok = false
+    }
+    let kcr3: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3a)
+    let okld: bool = elf_load_at(384 as u32, elf_size_at(0 as u32))
+    let sp: u64 = elf_stack_top()
+    let top: u64 = elf_stack_base() + (32768 as u64)
+    let bottom: u64 = elf_stack_base()
+    if okld == false {
+        ok = false
+    }
+    if pte_of(cr3a, bottom - (4096 as u64)) != (0 as u64) {
+        ok = false
+    }
+    if (pte_of(cr3a, bottom) & (1 as u64)) == (0 as u64) {
+        ok = false
+    }
+    if (pte_of(cr3a, bottom + (16384 as u64)) & (1 as u64)) == (0 as u64) {
+        ok = false
+    }
+    if (pte_of(cr3a, top - (4096 as u64)) & (1 as u64)) == (0 as u64) {
+        ok = false
+    }
+    asm("stac" ::: "memory")
+    volatile_write(bottom as @u64, 0x1111 as u64)
+    volatile_write((bottom + (16384 as u64)) as @u64, 0x2222 as u64)
+    volatile_write((top - (4096 as u64)) as @u64, 0x3333 as u64)
+    if volatile_read(bottom as @u64) != (0x1111 as u64) {
+        ok = false
+    }
+    if volatile_read((bottom + (16384 as u64)) as @u64) != (0x2222 as u64) {
+        ok = false
+    }
+    if volatile_read((top - (4096 as u64)) as @u64) != (0x3333 as u64) {
+        ok = false
+    }
+    asm("clac" ::: "memory")
+    klog_hex64("[stack] bottom=", bottom)
+    klog_hex64("[stack] top=", top)
+    klog_dec("[stack] span ok=", bool2u64(ok))
+    // Launch the loaded program on its randomized stack.
+    sched_setup_thread_ex(1 as u64, elf_entry(), sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, sp)
+    smp_set_cr3(kcr3)
+    sched_init(2 as u64)
+    let se: act() -> void = syscall_entry
+    syscall_setup(se as u64)
+    asm("sti")
+    if wait_done(1 as u64) == false {
+        ok = false
+    }
+    if sched_exit_code(1 as u64) != (12 as u64) {
+        ok = false
+    }
+    sched_reap_done()
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    // Phase 2: hand-launched overflow thread must die alone.
+    let fk0: u64 = sched_fault_kills()
+    let cr3b: u64 = sched_new_address_space(1 as u64)
+    if cr3b == (0 as u64) {
+        ok = false
+    }
+    let kcr3b: u64 = vmm_current_cr3()
+    smp_set_cr3(cr3b)
+    let code_pa: u64 = pmm_alloc_page()
+    if code_pa == (0 as u64) {
+        ok = false
+    }
+    if vmm_map(0x20000000 as u64, code_pa, 7 as u64) == false {
+        ok = false
+    }
+    let tick_now: u64 = volatile_read(sched_tick_ptr(0 as u64))
+    let bottom_b: u64 = (0x40000000 as u64) + ((1 as u64) + (tick_now % (8192 as u64))) * (4096 as u64)
+    mut boff: u64 = 0 as u64
+    loop boff < (32768 as u64) {
+        let spa: u64 = pmm_alloc_page()
+        if spa == (0 as u64) {
+            ok = false
+        }
+        if vmm_map(bottom_b + boff, spa, ((1 as u64) << (63 as u64)) | (7 as u64)) == false {
+            ok = false
+        }
+        boff += (4096 as u64)
+    }
+    vmm_guard_page(bottom_b - (4096 as u64))
+    let ue: act() -> void = user_overflow_entry
+    let src: u64 = ue as u64
+    let ue2: act() -> void = user_overflow_end
+    let nbytes: u64 = (ue2 as u64) - src
+    mut wi: u64 = 0 as u64
+    asm("stac" ::: "memory")
+    loop wi < nbytes {
+        let byte: u8 = volatile_read((src + wi) as @u8)
+        volatile_write((0x20000000 as u64 + wi) as @u8, byte)
+        wi += 1
+    }
+    asm("clac" ::: "memory")
+    sched_setup_thread_ex(1 as u64, 0x20000000 as u64, sched_stack1(), 0 as u64, 0x23 as u64, 0x1B as u64, bottom_b + (32768 as u64))
+    smp_set_cr3(kcr3b)
+    sched_yield()
+    mut wpoll: u64 = 0 as u64
+    loop wpoll < (4000 as u64) and sched_thread_state(1 as u64) != (3 as u64) {
+        sched_sleep(10 as u64)
+        wpoll += 1
+    }
+    if sched_thread_state(1 as u64) != (3 as u64) {
+        ok = false
+    }
+    if sched_fault_kills() != fk0 + (1 as u64) {
+        ok = false
+    }
+    sched_reap_done()
+    if pmm_free_count() != baseline {
+        ok = false
+    }
+    klog_dec("[stack] overflow ok=", bool2u64(ok))
+    klog_dec("[stack] test ok=", bool2u64(ok))
+    serial_write("[stack] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

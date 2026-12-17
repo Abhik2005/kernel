@@ -1,0 +1,72 @@
+// vblk_probe2.vl — confirm modern common-cfg offsets empirically (T47).
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/pci.vl"
+use "../src/drivers/apic.vl"
+
+act c32(base: u64, off: u64) -> u32 {
+    return volatile_read((base + off) as @u32)
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo virtio probe2 (T47) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    apic_enable()
+    pci_enum()
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let id32: u32 = pci_cfg_read32(bus, slot, fn, 0 as u32)
+            if (id32 & (65535 as u32)) == (0x1AF4 as u32) {
+                let did: u64 = (id32 >> (16 as u32)) as u64
+                klog_dec("[p2] virtio dev=", did)
+                // common cfg = BAR4 + 0 (cap64), notify = BAR4+0x3000
+                let base: u64 = pci_device_bar(idx, 4 as u64)
+                serial_write("[p2] BAR4=")
+                klog_hex64("", base)
+                // reset via device_status candidates
+                volatile_write((base + (72 as u64)) as @u8, 0 as u8)
+                volatile_write((base + (68 as u64)) as @u8, 0 as u8)
+                let sel0: u32 = c32(base, 0 as u64)
+                klog_dec("[p2] qsel after reset=", sel0 as u64)
+                volatile_write(base as @u32, 0 as u32)
+                let sz: u32 = c32(base, 4 as u64)
+                klog_dec("[p2] qsize sel0=", sz as u64)
+                volatile_write((base + (16 as u64)) as @u32, 0x12344000 as u32)
+                let dl: u32 = c32(base, 16 as u64)
+                klog_hex64("[p2] desc_lo@0x10 readback=", dl as u64)
+                volatile_write((base + (72 as u64)) as @u8, 15 as u8)
+                let st48: u32 = c32(base, 72 as u64)
+                let st44: u32 = c32(base, 68 as u64)
+                klog_dec("[p2] status@72=", st48 as u64)
+                klog_dec("[p2] status@68=", st44 as u64)
+                volatile_write((base + (48 as u64)) as @u32, 0 as u32)
+                let feat: u32 = c32(base, 52 as u64)
+                klog_hex64("[p2] devfeat sel0=", feat as u64)
+                volatile_write((base + (48 as u64)) as @u32, 1 as u32)
+                let feat1: u32 = c32(base, 52 as u64)
+                klog_hex64("[p2] devfeat sel1=", feat1 as u64)
+                let msixv: u32 = c32(base, 8 as u64)
+                klog_hex64("[p2] @8=", msixv as u64)
+                let noff: u32 = c32(base, 12 as u64)
+                klog_hex64("[p2] @12=", noff as u64)
+                found = true
+            }
+        }
+        idx += 1
+    }
+    serial_write("[p2] done\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

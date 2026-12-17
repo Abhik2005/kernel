@@ -1,0 +1,54 @@
+// user_heap.vl — brk/mmap-lite user program (ROADMAP T39).
+//
+// Runs as thread 1: brk heap arena base 0x30800000. Checks:
+// brk(0) query, grow 2 pages + pattern write/read, shrink +
+// regrow (first page intact, second page re-zeroed by demand
+// fault-in), brk below base -> -1, mmap(NULL, 2 pages, RW,
+// PRIVATE|ANON) in the 0x38800000 arena + pattern, mmap with
+// explicit arena hint, mmap len0 -> -1, mmap non-anon -> -1,
+// munmap of the first mapping -> 0. Exits 80 (81..88 per check).
+
+
+
+
+
+
+use "userlib.vl"
+act _start() -> void {
+    let base: u64 = 0x30800000 as u64
+    let arena: u64 = 0x38800000 as u64
+    let b0: u64 = sys_gen(21 as u64, 0 as u64, 0 as u64, 0 as u64)
+    check(b0 == base, 81 as u64)
+    let b1: u64 = sys_gen(21 as u64, base + (8192 as u64), 0 as u64, 0 as u64)
+    check(b1 == base + (8192 as u64), 82 as u64)
+    volatile_write(base as @u64, 0xBEEF0001 as u64)
+    volatile_write((base + (4096 as u64)) as @u64, 0xBEEF0002 as u64)
+    check(volatile_read(base as @u64) == (0xBEEF0001 as u64), 82 as u64)
+    check(volatile_read((base + (4096 as u64)) as @u64) == (0xBEEF0002 as u64), 82 as u64)
+    let b2: u64 = sys_gen(21 as u64, base + (4096 as u64), 0 as u64, 0 as u64)
+    check(b2 == base + (4096 as u64), 83 as u64)
+    let b3: u64 = sys_gen(21 as u64, base + (8192 as u64), 0 as u64, 0 as u64)
+    check(b3 == base + (8192 as u64), 83 as u64)
+    check(volatile_read(base as @u64) == (0xBEEF0001 as u64), 83 as u64)
+    check(volatile_read((base + (4096 as u64)) as @u64) == (0 as u64), 83 as u64)
+    let bbad: u64 = sys_gen(21 as u64, base - (4096 as u64), 0 as u64, 0 as u64)
+    check(bbad == ((0 as u64) - (1 as u64)), 84 as u64)
+    let m1: u64 = sys_mmap(0 as u64, 8192 as u64, 3 as u64, 34 as u64)
+    check(m1 == arena, 85 as u64)
+    volatile_write(m1 as @u64, 0xCAFE0001 as u64)
+    volatile_write((m1 + (4096 as u64)) as @u64, 0xCAFE0002 as u64)
+    check(volatile_read(m1 as @u64) == (0xCAFE0001 as u64), 85 as u64)
+    let hint: u64 = arena + (65536 as u64)
+    let m2: u64 = sys_mmap(hint, 4096 as u64, 3 as u64, 34 as u64)
+    check(m2 == hint, 86 as u64)
+    volatile_write(m2 as @u64, 0xCAFE0003 as u64)
+    check(volatile_read(m2 as @u64) == (0xCAFE0003 as u64), 86 as u64)
+    let mzero: u64 = sys_mmap(0 as u64, 0 as u64, 3 as u64, 34 as u64)
+    check(mzero == ((0 as u64) - (1 as u64)), 87 as u64)
+    let mflag: u64 = sys_mmap(0 as u64, 4096 as u64, 3 as u64, 2 as u64)
+    check(mflag == ((0 as u64) - (1 as u64)), 87 as u64)
+    let mu: u64 = sys_munmap(m1, 8192 as u64)
+    check(mu == (0 as u64), 88 as u64)
+    user_puts("user_heap ok\n")
+    sys_exit(80 as u64)
+}

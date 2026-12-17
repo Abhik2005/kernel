@@ -1,0 +1,70 @@
+// panic_test.vl — deliberate-fault test (ROADMAP M2).
+//
+// Separate ELF from kmain.vl (same boot.o/panic.o, own `kmain` symbol):
+// triggers a runtime division-by-zero (divisor read from zero-filled
+// zone memory, spike-verified to emit velo_div_guard(...)). The guard
+// calls velo_kernel_panic("division by zero") from
+// runtime/velo_freestanding.h; the strong override in panic.c must
+// print `[velo panic] division by zero` to COM1 and halt. If the weak
+// default were linked instead, serial would show nothing after the
+// banner line. Build:
+//
+//   velo build tests/panic_test.vl build/boot.o build/panic.o \
+//       --freestanding --target x86_64-elf -T linker.ld \
+//       -o build/panic_test.elf
+
+act outb(port: u16, val: u8) -> void {
+    asm("outb %0, %1": : "a" (val), "Nd" (port))
+}
+
+act inb(port: u16) -> u8 {
+    mut val: u8 = 0 as u8
+    asm("inb %1, %0": "=a" (val): "Nd" (port))
+    return val
+}
+
+act serial_init() -> void {
+    outb(0x3F9 as u16, 0x00 as u8)
+    outb(0x3FB as u16, 0x80 as u8)
+    outb(0x3F8 as u16, 0x01 as u8)
+    outb(0x3F9 as u16, 0x00 as u8)
+    outb(0x3FB as u16, 0x03 as u8)
+    outb(0x3FA as u16, 0xC7 as u8)
+    outb(0x3FC as u16, 0x0B as u8)
+}
+
+act serial_putc(ch: u8) -> void {
+    loop (inb(0x3FD as u16) & (0x20 as u8)) == (0 as u8) {
+    }
+    outb(0x3F8 as u16, ch)
+}
+
+act serial_write(msg: string) -> void {
+    mut i: i32 = 0
+    loop msg[i] != (0 as u8) {
+        serial_putc(msg[i])
+        i += 1
+    }
+}
+
+act kmain() -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo panic test (M2) ===\r\n")
+    serial_write("[panic test] triggering deliberate division by zero...\r\n")
+
+    mut slab: [64]u8
+    zone (@slab[0], 64) {
+        let arr: @i32 = zone_alloc(@i32, 4)
+        // arr[1] is zero (zone memory is zero-filled): the emitted
+        // velo_div_guard(arr[1]) must panic before the division.
+        let boom: i32 = 100 / arr[1]
+        serial_write("[panic test] UNREACHABLE: division returned ")
+        serial_putc((48 as u8) + (boom as u8))
+        serial_write("\r\n")
+    }
+
+    loop {
+        asm("hlt")
+    }
+}

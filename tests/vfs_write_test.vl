@@ -1,0 +1,86 @@
+// vfs_write_test.vl — writable VFS test (ROADMAP M23).
+//
+// Creates OUT.TXT (100 reserved bytes) through the VFS, writes two
+// chunks, closes, syncs (cache writeback + superblock/directory
+// persist), lists the directory, invalidates the sector cache so
+// the re-read must come from disk, and verifies contents persist.
+// Also checks duplicate-create rejection.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+use "../src/mm/vfs.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act fill_at(dst: u64, s: string) -> u64 {
+    mut i: i32 = 0
+    loop s[i] != (0 as u8) {
+        volatile_write((dst + (i as u64)) as @u8, s[i])
+        i += 1
+    }
+    return i as u64
+}
+
+act match_at(buf: u64, off: u64, s: string) -> bool {
+    mut i: i32 = 0
+    loop s[i] != (0 as u8) {
+        if volatile_read((buf + off + (i as u64)) as @u8) != s[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS write test (M23) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    if vfs_init() == false {
+        serial_write("[vfs] FAIL: mount failed\r\n")
+        loop {
+            asm("hlt")
+        }
+    }
+    let buf: u64 = heap_alloc(512 as u64)
+    let n1_want: u64 = fill_at(buf, "written via vfs!\n")
+    let n2_want: u64 = fill_at(buf + (17 as u64), "second chunk\n")
+
+    let fd: i64 = vfs_create("OUT.TXT", 100 as u32)
+    klog_dec("[vfs] create ok=", bool2u64(fd >= (0 as i64)))
+    let w1: u32 = vfs_write(fd, buf, 17 as u32)
+    let w2: u32 = vfs_write(fd, buf + (17 as u64), 13 as u32)
+    klog_dec("[vfs] wrote ok=", bool2u64(w1 == (17 as u32) and w2 == (13 as u32) and n1_want == (17 as u64) and n2_want == (13 as u64)))
+    vfs_close(fd)
+    vfs_sync()
+    vfs_list()
+    vfs_invalidate_cache()
+
+    let fd2: i64 = vfs_open("OUT.TXT")
+    let n1: u32 = vfs_read(fd2, buf, 64 as u32)
+    let persist_ok: bool = n1 == (64 as u32) and match_at(buf, 0 as u64, "written via vfs!\n") and match_at(buf, 17 as u64, "second chunk\n")
+    klog_dec("[vfs] persist ok=", bool2u64(persist_ok))
+    let n2: u32 = vfs_read(fd2, buf, 64 as u32)
+    klog_dec("[vfs] tail ok=", bool2u64(n2 == (36 as u32)))
+    let n3: u32 = vfs_read(fd2, buf, 64 as u32)
+    klog_dec("[vfs] eof ok=", bool2u64(n3 == (0 as u32)))
+    vfs_close(fd2)
+
+    let dup: i64 = vfs_create("OUT.TXT", 100 as u32)
+    klog_dec("[vfs] dup ok=", bool2u64(dup == (-1 as i64)))
+
+    serial_write("[vfs] halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

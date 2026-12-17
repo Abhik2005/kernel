@@ -1,0 +1,90 @@
+// align_test.vl — heap alignment guarantees test (ROADMAP T66).
+//
+// heap_alloc_align must honor alignments up to 4096 (slab
+// class alignment at/below the class size, buddy page
+// alignment above it), reject non-powers-of-two and >4096,
+// and return memory that survives a write pattern + free.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/heap.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act try_align(size: u64, align: u64) -> bool {
+    let p: u64 = heap_alloc_align(size, align)
+    if p == (0 as u64) {
+        return false
+    }
+    if (p & (align - (1 as u64))) != (0 as u64) {
+        heap_free(p)
+        return false
+    }
+    volatile_write(p as @u64, 0xABAD1DEA as u64)
+    volatile_write((p + size - (8 as u64)) as @u64, 0x5EEDFACE as u64)
+    let okv: bool = volatile_read(p as @u64) == (0xABAD1DEA as u64) and volatile_read((p + size - (8 as u64)) as @u64) == (0x5EEDFACE as u64)
+    heap_free(p)
+    return okv
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo heap alignment test (T66) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    heap_init()
+    mut ok: bool = true
+    let base: u64 = pmm_free_count()
+    mut good: bool = true
+    mut sz: u64 = 0 as u64
+    mut sizes: [7]u64
+    sizes[0] = 16 as u64
+    sizes[1] = 100 as u64
+    sizes[2] = 500 as u64
+    sizes[3] = 2000 as u64
+    sizes[4] = 5000 as u64
+    sizes[5] = 70000 as u64
+    sizes[6] = 300000 as u64
+    mut si: i32 = 0
+    loop si < (7 as i32) {
+        sz = sizes[si]
+        if try_align(sz, 16 as u64) == false {
+            good = false
+        }
+        if try_align(sz, 256 as u64) == false {
+            good = false
+        }
+        if try_align(sz, 4096 as u64) == false {
+            good = false
+        }
+        si += 1
+    }
+    klog_dec("[align] matrix ok=", bool2u64(good))
+    if good == false {
+        ok = false
+    }
+    let bad1: bool = heap_alloc_align(64 as u64, 24 as u64) == (0 as u64)
+    let bad2: bool = heap_alloc_align(64 as u64, 8192 as u64) == (0 as u64)
+    let bad_ok: bool = bad1 and bad2
+    klog_dec("[align] rejects ok=", bool2u64(bad_ok))
+    if bad_ok == false {
+        ok = false
+    }
+    let after: u64 = pmm_free_count()
+    klog_dec("[align] pmm restored ok=", bool2u64(after == base))
+    if after != base {
+        ok = false
+    }
+    klog_dec("[align] test ok=", bool2u64(ok))
+    serial_write("[align] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

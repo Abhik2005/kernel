@@ -1,0 +1,220 @@
+// vfsdel_test.vl — VFS delete/rename/truncate test (ROADMAP T31, gap 6.1).
+//
+// Kernel-side acts only (no threads): create A/B with distinct
+// patterns, delete A (open fails, second delete fails), create C
+// reusing A's freed extent + directory slot, rename C->C2 (old
+// name gone, rename onto existing name refused), truncate shrink
+// then extend back into the just-freed extent (new range reads
+// zero), extend blocked by a following file, and sync persistence
+// across cache invalidation.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/mm/vfs.vl"
+use "../src/mm/heap.vl"
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+act fill_pat(dst: u64, n: u64, seed: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, ((i * (3 as u64) + seed) % (256 as u64)) as u8)
+        i += 1
+    }
+}
+
+act check_pat(dst: u64, n: u64, seed: u64) -> bool {
+    mut i: u64 = 0 as u64
+    mut good: bool = true
+    loop i < n {
+        if volatile_read((dst + i) as @u8) != (((i * (3 as u64) + seed) % (256 as u64)) as u8) {
+            good = false
+        }
+        i += 1
+    }
+    return good
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo VFS delete/rename/truncate (T31) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = vfs_init()
+    heap_init()
+    let bp: u64 = heap_alloc(2048 as u64)
+    if bp == (0 as u64) {
+        ok = false
+    }
+    // Create A (1024 B, seed 10) and B (1024 B, seed 20).
+    let fda: i64 = vfs_create("A.TXT", 1024 as u32)
+    if fda < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 1024 as u64, 10 as u64)
+    if fda >= (0 as i64) and vfs_write(fda, bp, 1024 as u32) != (1024 as u32) {
+        ok = false
+    }
+    if fda >= (0 as i64) {
+        vfs_close(fda)
+    }
+    let fdb: i64 = vfs_create("B.TXT", 1024 as u32)
+    if fdb < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 1024 as u64, 20 as u64)
+    if fdb >= (0 as i64) and vfs_write(fdb, bp, 1024 as u32) != (1024 as u32) {
+        ok = false
+    }
+    if fdb >= (0 as i64) {
+        vfs_close(fdb)
+    }
+    // Delete A: gone for open, second delete refused.
+    if vfs_delete("A.TXT") == false {
+        ok = false
+    }
+    if vfs_open("A.TXT") != (-1 as i64) {
+        ok = false
+    }
+    if vfs_delete("A.TXT") {
+        ok = false
+    }
+    klog_dec("[vfsdel] delete ok=", bool2u64(ok))
+    // Create C (512 B): reuses A's directory slot + extent space.
+    let fdc: i64 = vfs_create("C.TXT", 512 as u32)
+    if fdc < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 512 as u64, 30 as u64)
+    if fdc >= (0 as i64) and vfs_write(fdc, bp, 512 as u32) != (512 as u32) {
+        ok = false
+    }
+    if fdc >= (0 as i64) {
+        vfs_close(fdc)
+    }
+    let fdc2: i64 = vfs_open("C.TXT")
+    if fdc2 < (0 as i64) {
+        ok = false
+    }
+    if fdc2 >= (0 as i64) {
+        let got: u32 = vfs_read(fdc2, bp, 512 as u32)
+        if got != (512 as u32) or check_pat(bp, 512 as u64, 30 as u64) == false {
+            ok = false
+        }
+        vfs_close(fdc2)
+    }
+    // Rename C.TXT -> C2.TXT; clash and missing-source refused.
+    if vfs_rename("C.TXT", "C2.TXT") == false {
+        ok = false
+    }
+    if vfs_open("C.TXT") != (-1 as i64) {
+        ok = false
+    }
+    if vfs_rename("C2.TXT", "B.TXT") {
+        ok = false
+    }
+    if vfs_rename("NOPE.TXT", "X.TXT") {
+        ok = false
+    }
+    let fdc3: i64 = vfs_open("C2.TXT")
+    if fdc3 < (0 as i64) {
+        ok = false
+    }
+    if fdc3 >= (0 as i64) {
+        let got2: u32 = vfs_read(fdc3, bp, 512 as u32)
+        if got2 != (512 as u32) or check_pat(bp, 512 as u64, 30 as u64) == false {
+            ok = false
+        }
+        vfs_close(fdc3)
+    }
+    klog_dec("[vfsdel] rename ok=", bool2u64(ok))
+    // Truncate: shrink T to 100, extend back to 2048 (zero fill),
+    // then a further extend must fail (U sits at the bump point).
+    let fdt: i64 = vfs_create("T.TXT", 2048 as u32)
+    klog_dec("[vfsdel] dbg T create fd=", fdt as u64)
+    if fdt < (0 as i64) {
+        ok = false
+    }
+    fill_pat(bp, 2048 as u64, 40 as u64)
+    if fdt >= (0 as i64) and vfs_write(fdt, bp, 2048 as u32) != (2048 as u32) {
+        ok = false
+    }
+    if fdt >= (0 as i64) {
+        klog_dec("[vfsdel] dbg shrink=", bool2u64(vfs_truncate(fdt, 100 as u64)))
+    }
+    if fdt >= (0 as i64) {
+        klog_dec("[vfsdel] dbg extend=", bool2u64(vfs_truncate(fdt, 2048 as u64)))
+    }
+    if fdt >= (0 as i64) {
+        vfs_close(fdt)
+    }
+    let fdt2: i64 = vfs_open("T.TXT")
+    if fdt2 < (0 as i64) {
+        ok = false
+    }
+    if fdt2 >= (0 as i64) {
+        let got3: u32 = vfs_read(fdt2, bp, 2048 as u32)
+        if got3 != (2048 as u32) {
+            ok = false
+        }
+        if check_pat(bp, 100 as u64, 40 as u64) == false {
+            ok = false
+        }
+        klog_dec("[vfsdel] dbg got3=", got3 as u64)
+        mut zi: u64 = 100 as u64
+        loop zi < (2048 as u64) {
+            if volatile_read((bp + zi) as @u8) != (0 as u8) {
+                klog_dec("[vfsdel] dbg nonzero at=", zi)
+                ok = false
+            }
+            zi += 1
+        }
+        vfs_close(fdt2)
+    }
+    let fdu: i64 = vfs_create("U.TXT", 1024 as u32)
+    if fdu < (0 as i64) {
+        ok = false
+    }
+    if fdu >= (0 as i64) {
+        vfs_close(fdu)
+    }
+    let fdt3: i64 = vfs_open("T.TXT")
+    klog_dec("[vfsdel] dbg T reopen fd=", fdt3 as u64)
+    if fdt3 >= (0 as i64) {
+        let bext: bool = vfs_truncate(fdt3, 100000 as u64)
+        klog_dec("[vfsdel] dbg blocked-extend returned=", bool2u64(bext))
+        if bext {
+            ok = false
+        }
+        vfs_close(fdt3)
+    } else {
+        ok = false
+    }
+    klog_dec("[vfsdel] trunc ok=", bool2u64(ok))
+    // Persistence: sync, invalidate cache, re-read C2 + T.
+    vfs_sync()
+    vfs_invalidate_cache()
+    let fdp: i64 = vfs_open("C2.TXT")
+    if fdp < (0 as i64) {
+        ok = false
+    }
+    if fdp >= (0 as i64) {
+        let got4: u32 = vfs_read(fdp, bp, 512 as u32)
+        if got4 != (512 as u32) or check_pat(bp, 512 as u64, 30 as u64) == false {
+            ok = false
+        }
+        vfs_close(fdp)
+    }
+    klog_dec("[vfsdel] test ok=", bool2u64(ok))
+    serial_write("[vfsdel] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}
