@@ -79,6 +79,9 @@ class QemuRun:
     def __init__(self, name, elf, extra_args=(), monitor=False, use_kernel=True):
         self.log_path = BUILD / f"serial_{name}.log"
         self.log_path.unlink(missing_ok=True)
+        self.err_path = BUILD / f"qemu_{name}.err"
+        self.err_path.unlink(missing_ok=True)
+        self._err_fh = open(self.err_path, "wb")
         args = ["qemu-system-x86_64"]
         # Cases may override the CPU model (baremetal: qemu64);
         # duplicate -cpu flags are rejected by some QEMU builds.
@@ -93,7 +96,7 @@ class QemuRun:
         self.proc = subprocess.Popen(
             args, cwd=ROOT,
             stdin=subprocess.PIPE if monitor else subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=self._err_fh)
         self.name = name
 
     def text(self):
@@ -121,6 +124,10 @@ class QemuRun:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait(timeout=10)
+        try:
+            self._err_fh.close()
+        except Exception:
+            pass
 
 
 def check(cond, label):
@@ -1639,6 +1646,22 @@ def main(argv):
             print(f"    {'ok  ' if r_ok else 'FAIL'}  {label}")
         if not ok:
             failures += 1
+            # Diagnostics: tail of the serial log + QEMU stderr,
+            # so failures like a silent baremetal hang are
+            # debuggable from CI output alone.
+            try:
+                tail = (BUILD / f"serial_{name}.log").read_bytes().decode("ascii", "replace").splitlines()[-15:]
+                if tail:
+                    print(f"    serial[{name}] tail:")
+                    for ln in tail:
+                        print(f"      {ln}")
+                err = (BUILD / f"qemu_{name}.err").read_bytes().decode("ascii", "replace").splitlines()[:10]
+                if err:
+                    print(f"    qemu[{name}] stderr:")
+                    for ln in err:
+                        print(f"      {ln}")
+            except Exception:
+                pass
     print(f"\n{len(selected) - failures}/{len(selected)} cases passed")
     return 1 if failures else 0
 

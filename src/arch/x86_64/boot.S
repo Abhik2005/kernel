@@ -166,17 +166,33 @@ _start:
 long_mode_start:
 	/* Gated feature enable (T5): NXE iff CPUID.80000001:EDX.20,
 	 * SMEP iff CPUID.7:EBX.7, SMAP iff CPUID.7:EBX.21. (Setting
-	 * unsupported CR4 bits faults on QEMU's qemu64 model.) */
+	 * unsupported CR4 bits faults on QEMU's qemu64 model.) Max-leaf
+	 * checks first (T90): older QEMU qemu64 models may return
+	 * garbage EBX for leaf 7 when the max basic leaf is < 7, which
+	 * would set bogus CR4 bits and #GP before serial init. */
+	xor %eax, %eax
+	cpuid
+	mov %eax, %r10d                   /* r10d = max basic leaf */
+	mov $0x80000000, %eax
+	cpuid
+	cmp $0x80000001, %eax
+	jb .Lno_nx
 	mov $0x80000001, %eax
 	cpuid
 	mov %edx, %r8d
 	shr $20, %r8
 	and $1, %r8
 	shl $11, %r8                      /* r8 = EFER.NXE bit or 0 */
+	jmp .Lhave_nx
+.Lno_nx:
+	xor %r8, %r8
+.Lhave_nx:
+	mov %cr4, %r9
+	cmp $7, %r10d
+	jb .Lskip_sms
 	mov $7, %eax
 	xor %ecx, %ecx
 	cpuid
-	mov %cr4, %r9
 	test $0x80, %ebx
 	jz .Lno_smep
 	or $0x100000, %r9
@@ -185,6 +201,7 @@ long_mode_start:
 	jz .Lno_smap
 	or $0x200000, %r9
 .Lno_smap:
+.Lskip_sms:
 	mov %r9, %cr4
 	mov $0xC0000080, %ecx
 	rdmsr
