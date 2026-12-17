@@ -266,7 +266,7 @@ build/user_sig.elf: tests/user_sig.vl tests/user.ld build/user_lib.o build/user_
 	VELO_CFLAGS="-mno-sse -mno-mmx -mno-sse2" $(VELO) build tests/user_sig.vl build/user_lib.o build/user_sig_stub.o --freestanding --target x86_64-elf -T tests/user.ld -o $@
 
 build/user_pie.elf: tests/user_pie.vl tests/user_pie.ld build/user_lib.o tests/userlib.vl
-	VELO_CFLAGS="-pie -mno-sse -mno-mmx -mno-sse2" $(VELO) build tests/user_pie.vl build/user_lib.o --freestanding --target x86_64-elf -T tests/user_pie.ld -o $@
+	VELO_CFLAGS="-pie -mno-sse -mno-mmx -mno-sse2" VELO_LDFLAGS="-pie -Wl,-z,noexecstack" $(VELO) build tests/user_pie.vl build/user_lib.o --freestanding --target x86_64-elf -T tests/user_pie.ld -o $@
 
 build/user_line.elf: tests/user_line.vl tests/user.ld build/user_lib.o build/user_sig_stub.o tests/userlib.vl
 	VELO_CFLAGS="-mno-sse -mno-mmx -mno-sse2" $(VELO) build tests/user_line.vl build/user_lib.o build/user_sig_stub.o --freestanding --target x86_64-elf -T tests/user.ld -o $@
