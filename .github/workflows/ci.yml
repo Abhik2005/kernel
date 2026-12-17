@@ -77,6 +77,7 @@ jobs:
         run: |
           make clean-cache
           make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" all
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" build/disk.img build/ring3_test.elf build/elfload_test.elf build/multi_test.elf build/spawn_test.elf build/net_test.elf build/launcher_test.elf build/fuzz_test.elf build/vfsdel_test.elf build/power_test.elf
           make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" check
 
       - name: QEMU smoke subset

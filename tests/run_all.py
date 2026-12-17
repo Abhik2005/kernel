@@ -79,7 +79,11 @@ class QemuRun:
     def __init__(self, name, elf, extra_args=(), monitor=False, use_kernel=True):
         self.log_path = BUILD / f"serial_{name}.log"
         self.log_path.unlink(missing_ok=True)
-        args = ["qemu-system-x86_64", "-cpu", "max"]
+        args = ["qemu-system-x86_64"]
+        # Cases may override the CPU model (baremetal: qemu64);
+        # duplicate -cpu flags are rejected by some QEMU builds.
+        if "-cpu" not in extra_args:
+            args += ["-cpu", "max"]
         if use_kernel:
             args += ["-kernel", str(elf)]
         args += ["-serial", f"file:{self.log_path}",
@@ -1278,7 +1282,7 @@ def case_baremetal():
     extra = ["-cpu", "qemu64",
              "-drive", f"file={DISK},format=raw,if=ide,index=0"]
     return run_and_assert(
-        "baremetal", "kernel.elf", extra, "tick 1000", 60,
+        "baremetal", "kernel.elf", extra, "tick 1000", 90,
         lambda t: [
             ("[pmm] ready" in t, "PMM ready on qemu64"),
             ("[fb] PCI VGA framebuffer 1024x768x32" in t, "framebuffer up on qemu64"),
