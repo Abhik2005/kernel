@@ -93,4 +93,5 @@ jobs:
           path: |
             kernel/build/serial_*.log
             kernel/build/qemu_*.err
+            kernel/build/kernel.elf
           if-no-files-found: ignore
