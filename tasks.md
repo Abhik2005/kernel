@@ -915,6 +915,18 @@ evidence line, and strike the gap(s) in `gaps.md`.
   bits23:20=IOCQES(4) (QEMU validates via
   err_invalid_create_cq_entry_size); CQEs are DW2=sq_head|sq_id,
   DW3=cid|status<<16 with phase in status bit 0. Suite 85/85.
+- [x] **T86. File-backed mmap** (gaps 7.4 residual) ✅ 2026-12-17
+  mmap without MAP_ANONYMOUS maps a VFS file (fd in r10, offset
+  in r8, flags stay in r9 for ABI compat): lazy tag-7 PTEs
+  (entry bits40-44, page-in-file bits12-37, want-write bit38)
+  faulted in by sched_demand_fault_in via vfs_file_page (contig
+  extent sectors, zero past EOF). PROT_WRITE installs a private
+  writable copy (file never written through; fork COW applies;
+  bit10 set keeps pages out of demand-zero reclaim).
+  MAP_SHARED rejected EINVAL; bad fd EBADF; unaligned offset
+  EINVAL. New `filemap` case (USER_S.ELF: RO content, private
+  write isolation vs read(), offset mapping vs streamed read,
+  past-EOF zeros, refusals; PMM baseline restored). Suite 86/86.
 
 ---
 

@@ -31,7 +31,7 @@ for i in range(512, 1024):
 elf_sizes = []
 for j, elf_path in enumerate(sys.argv[2:]):
     elf = open(elf_path, "rb").read()
-    off = [196608, 32768, 65536, 98304, 131072, 163840, 229376, 262144, 294912, 327680, 360448, 393216, 425984, 458752, 491520, 524288, 557056, 589824][j]
+    off = [196608, 32768, 65536, 98304, 131072, 163840, 229376, 262144, 294912, 327680, 360448, 393216, 425984, 458752, 491520, 524288, 557056, 589824, 622592][j]
     d[off:off + len(elf)] = elf
     struct.pack_into("<I", d, 1024 + 4 * j, len(elf))
     elf_sizes.append(len(elf))
@@ -39,10 +39,10 @@ for j, elf_path in enumerate(sys.argv[2:]):
 # HELLO.TXT payload at sector 32. Entries for embedded ELFs point at
 # their LBA384/64/128 payloads with sizes from sector 2 above.
 # (USER_A moved off LBA8 in T33+: its span overlapped sb/dir sectors.)
-elf_lbas = [384, 64, 128, 192, 256, 320, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1088, 1152]
+elf_lbas = [384, 64, 128, 192, 256, 320, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1088, 1152, 1216]
 files = [("HELLO.TXT", 32, 15)]
 for j, sz in enumerate(elf_sizes):
-    files.append((["USER_A.ELF", "USER_B.ELF", "USER_C.ELF", "USER_D.ELF", "USER_E.ELF", "USER_F.ELF", "USER_G.ELF", "USER_H.ELF", "USER_I.ELF", "USER_J.ELF", "USER_K.ELF", "USER_L.ELF", "USER_M.ELF", "USER_N.ELF", "USER_O.ELF", "USER_P.ELF", "USER_Q.ELF", "USER_R.ELF"][j], elf_lbas[j], sz))
+    files.append((["USER_A.ELF", "USER_B.ELF", "USER_C.ELF", "USER_D.ELF", "USER_E.ELF", "USER_F.ELF", "USER_G.ELF", "USER_H.ELF", "USER_I.ELF", "USER_J.ELF", "USER_K.ELF", "USER_L.ELF", "USER_M.ELF", "USER_N.ELF", "USER_O.ELF", "USER_P.ELF", "USER_Q.ELF", "USER_R.ELF", "USER_S.ELF"][j], elf_lbas[j], sz))
 d[32 * 512:32 * 512 + 15] = b"hello from vfs\n"
 sb = bytearray(512)
 sb[0:8] = b"VELFS1\x00\x00"

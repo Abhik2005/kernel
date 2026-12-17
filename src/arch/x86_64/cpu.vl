@@ -11,6 +11,7 @@ use "../../drivers/apic.vl"
 use "../../drivers/ata.vl"
 use "../../mm/pmm.vl"
 use "../../mm/vmm.vl"
+use "../../mm/vfs.vl"
 
 // --- GAS-provided storage accessors (cpu_data.S) ----------------------------
 extern act gdt_table_base() -> u64
@@ -1662,6 +1663,32 @@ act sched_demand_fault_in(err: u64) -> bool {
         }
         let fl2: u64 = (1 as u64) | (512 as u64) | (1024 as u64) | (pte & (4 as u64)) | (pte & ((1 as u64) << (63 as u64)))
         tab_write(pt, pt_idx, pg | fl2)
+        invlpg(va)
+        return true
+    }
+    if tag == (7 as u64) {
+        // VFS file page (T86): entry at bits 40-44, page-in-file at
+        // bits 12-37, want-write-private at bit 38. Installed pages
+        // carry bits 9+10 (demand/file markers): bit10 keeps them
+        // out of the demand-zero reclaim sweep, and fork COW still
+        // applies (it keys on bit9 + refcount). Writable-private
+        // mappings fault in as writable copies (MAP_PRIVATE: the
+        // file on disk is never written through the mapping).
+        let entry: u64 = (pte >> (40 as u64)) & (31 as u64)
+        let page: u64 = (pte >> (12 as u64)) & (0x3FFFFFF as u64)
+        let pg: u64 = pmm_alloc_page()
+        if pg == (0 as u64) {
+            return false
+        }
+        if vfs_file_page(entry, page, pg) == false {
+            pmm_free_page(pg)
+            return false
+        }
+        mut fl3: u64 = (1 as u64) | (512 as u64) | (1024 as u64) | (pte & (4 as u64)) | (pte & ((1 as u64) << (63 as u64)))
+        if ((pte >> (38 as u64)) & (1 as u64)) != (0 as u64) {
+            fl3 = fl3 | (2 as u64)
+        }
+        tab_write(pt, pt_idx, pg | fl3)
         invlpg(va)
         return true
     }

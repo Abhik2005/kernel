@@ -145,7 +145,7 @@ def ensure_disk():
     # positionally over argv, so a partial subset would shift every
     # ELF after the gap into the wrong slot -- only regenerate from a
     # complete set (or when no image exists at all).
-    elves = [BUILD / n for n in ("user_velo.elf", "user_b.elf", "user_c.elf", "user_vfs.elf", "user_argv.elf", "user_fault.elf", "user_sys.elf", "user_env.elf", "user_heap.elf", "user_sig.elf", "user_pie.elf", "user_line.elf", "user_net.elf", "user_spawn.elf", "user_fuzz.elf", "user_exc.elf", "user_shell.elf", "user_fork.elf")]
+    elves = [BUILD / n for n in ("user_velo.elf", "user_b.elf", "user_c.elf", "user_vfs.elf", "user_argv.elf", "user_fault.elf", "user_sys.elf", "user_env.elf", "user_heap.elf", "user_sig.elf", "user_pie.elf", "user_line.elf", "user_net.elf", "user_spawn.elf", "user_fuzz.elf", "user_exc.elf", "user_shell.elf", "user_fork.elf", "user_filemap.elf")]
     present = [str(e) for e in elves if e.exists()]
     if len(present) == len(elves) or not DISK.exists():
         args = [sys.executable, str(ROOT / "tests" / "make_disk.py"), str(DISK), *present]
@@ -473,7 +473,7 @@ def case_vfs():
     return run_and_assert(
         "vfs", "vfs_test.elf", extra, "[vfs] halted", 40,
         lambda t: [
-            ("[vfs] mounted, files=19" in t, "VELFS1 mounted (19 files)"),
+            ("[vfs] mounted, files=20" in t, "VELFS1 mounted (20 files)"),
             ("USER_A.ELF" in t and "USER_B.ELF" in t and "HELLO.TXT" in t, "directory listed"),
             ("[vfs] hello ok=1" in t, "HELLO.TXT contents verified"),
             ("[vfs] eof ok=1" in t, "EOF read returns 0"),
@@ -490,7 +490,7 @@ def case_vfssys():
     return run_and_assert(
         "vfssys", "vfs_syscall_test.elf", extra, "[vfssys] halted", 40,
         lambda t: [
-            ("[vfs] mounted, files=19" in t, "VFS mounted in kernel"),
+            ("[vfs] mounted, files=20" in t, "VFS mounted in kernel"),
             ("user read hello ok" in t, "ring3 read HELLO.TXT via syscall"),
             ("user eof ok" in t, "ring3 EOF read via syscall"),
             ("badptr rejected" in t, "kernel-VA read/write rejected (-1)"),
@@ -595,7 +595,7 @@ def case_grub():
         lambda t: [
             ("[pmm] ready" in t, "kernel booted via GRUB multiboot2"),
             ("[fb] PCI VGA framebuffer 1024x768x32" in t, "framebuffer up via GRUB boot"),
-            ("[vfs] mounted, files=19" in t, "VFS mounted (ATA disk attached)"),
+            ("[vfs] mounted, files=20" in t, "VFS mounted (ATA disk attached)"),
             ("[acpi] MADT ok=1" in t, "MADT parsed via GRUB boot"),
         ], use_kernel=False)
 
@@ -1436,7 +1436,7 @@ def case_ahciroot():
         "ahciroot", "kernel.elf", extra, "tick 1000", 90,
         lambda t: [
             ("[blk] backend=ahci" in t, "AHCI selected as root backend"),
-            ("[vfs] mounted, files=19" in t, "VFS mounted over AHCI"),
+            ("[vfs] mounted, files=20" in t, "VFS mounted over AHCI"),
             ("[init] shell thread=" in t, "shell launched from AHCI root"),
             ("tick 100" in t, "kernel ticking on AHCI root"),
         ])
@@ -1468,9 +1468,22 @@ def case_nvmeroot():
         "nvmeroot", "kernel.elf", extra, "tick 1000", 90,
         lambda t: [
             ("[blk] backend=nvme" in t, "NVMe selected as root backend"),
-            ("[vfs] mounted, files=19" in t, "VFS mounted over NVMe"),
+            ("[vfs] mounted, files=20" in t, "VFS mounted over NVMe"),
             ("[init] shell thread=" in t, "shell launched from NVMe root"),
             ("tick 100" in t, "kernel ticking on NVMe root"),
+        ])
+
+
+def case_filemap():
+    ensure_disk()
+    extra = ["-drive", f"file={DISK},format=raw,if=ide,index=0"]
+    return run_and_assert(
+        "filemap", "filemap_test.elf", extra, "[filemap] test halted", 90,
+        lambda t: [
+            ("[filemap] USER_S status=" in t, "USER_S launched by name"),
+            ("[filemap] exit ok=1" in t, "file mmap checks pass in user (exit 90)"),
+            ("[filemap] pmm restored ok=1" in t, "PMM baseline restored after reap"),
+            ("[filemap] test ok=1" in t, "file-backed mmap verified"),
         ])
 
 
@@ -1586,6 +1599,7 @@ CASES = {
     "nvme": case_nvme,
     "nvmeroot": case_nvmeroot,
     "fork": case_fork,
+    "filemap": case_filemap,
 }
 
 

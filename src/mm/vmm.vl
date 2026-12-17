@@ -255,6 +255,25 @@ view act vmm_map_lazy_file(va: u64, module: u64, file_off: u64, flags: u64) -> b
     return true
 }
 
+// File-backed lazy page (T86): tag 7 at bits 9-11, page-in-file
+// (26 bits) at bits 12-37, want-write-private at bit 38, VFS entry
+// index (5 bits) at bits 40-44. USER (bit 2) and NX (bit 63) ride
+// along from flags, matching the tag 5/6 encodings.
+view act vmm_map_lazy_vfs_file(va: u64, entry: u64, page: u64, flags: u64) -> bool {
+    if entry >= (32 as u64) {
+        return false
+    }
+    let pt: u64 = vmm_pt_for(va, flags)
+    let pt_idx: u64 = (va >> (12 as u64)) & (511 as u64)
+    mut enc: u64 = ((7 as u64) << (9 as u64)) | ((entry & (31 as u64)) << (40 as u64)) | (((page & (0x3FFFFFF as u64))) << (12 as u64)) | (flags & (4 as u64)) | (flags & ((1 as u64) << (63 as u64)))
+    if (flags & (2 as u64)) != (0 as u64) {
+        enc = enc | ((1 as u64) << (38 as u64))
+    }
+    tab_write(pt, pt_idx, enc)
+    invlpg(va)
+    return true
+}
+
 // Second-chance reclaim (T26): scan the low half of `root` for
 // present demand-zero pages (bit9 marker, bit10 clear). Pass 1
 // clears accessed bits (with invlpg); pass 2 evicts pages that

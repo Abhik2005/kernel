@@ -253,6 +253,9 @@ build/user_shell.elf: tests/user_shell.vl tests/user.ld build/user_lib.o tests/u
 build/user_fork.elf: tests/user_fork.vl tests/user.ld build/user_lib.o tests/userlib.vl
 	VELO_CFLAGS="-mno-sse -mno-mmx -mno-sse2" $(VELO) build tests/user_fork.vl build/user_lib.o --freestanding --target x86_64-elf -T tests/user.ld -o $@
 
+build/user_filemap.elf: tests/user_filemap.vl tests/user.ld build/user_lib.o tests/userlib.vl
+	VELO_CFLAGS="-mno-sse -mno-mmx -mno-sse2" $(VELO) build tests/user_filemap.vl build/user_lib.o --freestanding --target x86_64-elf -T tests/user.ld -o $@
+
 build/userfault_test.elf: tests/userfault_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ring3.o linker.ld
 	$(VELO) build tests/userfault_test.vl $(ASM_OBJS) build/ring3.o --freestanding \
 	    --target x86_64-elf -T linker.ld -o $@
@@ -474,6 +477,10 @@ build/shell_test.elf: tests/shell_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ring3.o 
 	$(VELO) build tests/shell_test.vl $(ASM_OBJS) build/ring3.o --freestanding \
 	    --target x86_64-elf -T linker.ld -o $@
 
+build/filemap_test.elf: tests/filemap_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ring3.o linker.ld
+	$(VELO) build tests/filemap_test.vl $(ASM_OBJS) build/ring3.o --freestanding \
+	    --target x86_64-elf -T linker.ld -o $@
+
 build/fork_test.elf: tests/fork_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ring3.o linker.ld
 	$(VELO) build tests/fork_test.vl $(ASM_OBJS) build/ring3.o --freestanding \
 	    --target x86_64-elf -T linker.ld -o $@
@@ -556,8 +563,8 @@ run-elfload-test: build/elfload_test.elf build/disk.img
 	    -serial stdio -display none -no-reboot -m 128
 
 PYTHON ?= python3
-build/disk.img: tests/make_disk.py build/user_velo.elf build/user_b.elf build/user_c.elf build/user_vfs.elf build/user_argv.elf build/user_fault.elf build/user_sys.elf build/user_env.elf build/user_heap.elf build/user_sig.elf build/user_pie.elf build/user_line.elf build/user_net.elf build/user_spawn.elf build/user_fuzz.elf build/user_exc.elf build/user_shell.elf build/user_fork.elf
-	$(PYTHON) tests/make_disk.py $@ build/user_velo.elf build/user_b.elf build/user_c.elf build/user_vfs.elf build/user_argv.elf build/user_fault.elf build/user_sys.elf build/user_env.elf build/user_heap.elf build/user_sig.elf build/user_pie.elf build/user_line.elf build/user_net.elf build/user_spawn.elf build/user_fuzz.elf build/user_exc.elf build/user_shell.elf build/user_fork.elf
+build/disk.img: tests/make_disk.py build/user_velo.elf build/user_b.elf build/user_c.elf build/user_vfs.elf build/user_argv.elf build/user_fault.elf build/user_sys.elf build/user_env.elf build/user_heap.elf build/user_sig.elf build/user_pie.elf build/user_line.elf build/user_net.elf build/user_spawn.elf build/user_fuzz.elf build/user_exc.elf build/user_shell.elf build/user_fork.elf build/user_filemap.elf
+	$(PYTHON) tests/make_disk.py $@ build/user_velo.elf build/user_b.elf build/user_c.elf build/user_vfs.elf build/user_argv.elf build/user_fault.elf build/user_sys.elf build/user_env.elf build/user_heap.elf build/user_sig.elf build/user_pie.elf build/user_line.elf build/user_net.elf build/user_spawn.elf build/user_fuzz.elf build/user_exc.elf build/user_shell.elf build/user_fork.elf build/user_filemap.elf
 
 audit: build/kernel.elf
 	x86_64-elf-nm -u build/kernel.elf; x86_64-elf-readelf -l build/kernel.elf
@@ -632,6 +639,8 @@ check:
 	$(VELO) check tests/exc_test.vl --freestanding
 	$(VELO) check tests/shell_test.vl --freestanding
 	$(VELO) check tests/fork_test.vl --freestanding
+	$(VELO) check tests/filemap_test.vl --freestanding
+	$(VELO) check tests/user_filemap.vl --freestanding
 	$(VELO) check tests/ahci_test.vl --freestanding
 	$(VELO) check tests/nvme_test.vl --freestanding
 	$(VELO) check tests/prio_test.vl --freestanding
@@ -650,7 +659,7 @@ host-check:
 clean-cache:
 	rm -rf .velo_cache
 
-test: clean-cache all build/panic_test.elf build/pf_test.elf build/vmm_test.elf build/heap_test.elf build/dev_test.elf build/ring3_test.elf build/elfload_test.elf build/sched_test.elf build/sched_pic_test.elf build/sleep_test.elf build/smp_test.elf build/smp_sched_test.elf build/mutex_test.elf build/as_test.elf build/multi_test.elf build/vfs_test.elf build/vfs_syscall_test.elf build/argv_test.elf build/vfs_write_test.elf build/pmm_smp_test.elf build/smp_multi_test.elf build/userfault_test.elf build/bootinfo_test.elf build/acpi_test.elf build/ioapic_test.elf build/msi_test.elf build/ecam_test.elf build/thread_test.elf build/idle_test.elf build/sync_test.elf build/mutex2_test.elf build/reclaim_test.elf build/demand_test.elf build/aslr_test.elf build/stack_test.elf build/heap2_test.elf build/bigmem_test.elf build/vfsdel_test.elf build/vfsdir_test.elf build/vfssync_test.elf build/ata2_test.elf build/part_test.elf build/dynload_test.elf build/syscall2_test.elf build/env_test.elf build/heap3_test.elf build/sig_test.elf build/pie_test.elf build/line_test.elf build/fb2_test.elf build/rtc_test.elf build/vblk_test.elf build/net_test.elf build/power_test.elf build/panic2_test.elf build/canary_test.elf build/guard_test.elf build/wd_test.elf build/launcher_test.elf build/spawn_test.elf build/fuzz_test.elf build/exc_test.elf build/prio_test.elf build/ramdisk_test.elf build/align_test.elf build/lru_test.elf build/diskfull_test.elf build/logring_test.elf build/shell_test.elf build/ahci_test.elf build/nvme_test.elf build/fork_test.elf build/limine_uefi.img build/disk.img
+test: clean-cache all build/panic_test.elf build/pf_test.elf build/vmm_test.elf build/heap_test.elf build/dev_test.elf build/ring3_test.elf build/elfload_test.elf build/sched_test.elf build/sched_pic_test.elf build/sleep_test.elf build/smp_test.elf build/smp_sched_test.elf build/mutex_test.elf build/as_test.elf build/multi_test.elf build/vfs_test.elf build/vfs_syscall_test.elf build/argv_test.elf build/vfs_write_test.elf build/pmm_smp_test.elf build/smp_multi_test.elf build/userfault_test.elf build/bootinfo_test.elf build/acpi_test.elf build/ioapic_test.elf build/msi_test.elf build/ecam_test.elf build/thread_test.elf build/idle_test.elf build/sync_test.elf build/mutex2_test.elf build/reclaim_test.elf build/demand_test.elf build/aslr_test.elf build/stack_test.elf build/heap2_test.elf build/bigmem_test.elf build/vfsdel_test.elf build/vfsdir_test.elf build/vfssync_test.elf build/ata2_test.elf build/part_test.elf build/dynload_test.elf build/syscall2_test.elf build/env_test.elf build/heap3_test.elf build/sig_test.elf build/pie_test.elf build/line_test.elf build/fb2_test.elf build/rtc_test.elf build/vblk_test.elf build/net_test.elf build/power_test.elf build/panic2_test.elf build/canary_test.elf build/guard_test.elf build/wd_test.elf build/launcher_test.elf build/spawn_test.elf build/fuzz_test.elf build/exc_test.elf build/prio_test.elf build/ramdisk_test.elf build/align_test.elf build/lru_test.elf build/diskfull_test.elf build/logring_test.elf build/shell_test.elf build/ahci_test.elf build/nvme_test.elf build/fork_test.elf build/filemap_test.elf build/limine_uefi.img build/disk.img
 	$(PYTHON) tests/run_all.py
 
 clean:

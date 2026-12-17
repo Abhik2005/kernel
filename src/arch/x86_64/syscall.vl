@@ -380,10 +380,31 @@ act sys_do_mmap(regs: @SysRegs) -> u64 {
         return sys_fail(12 as u64)
     }
     let bytes: u64 = sys_align_up(len)
-    // MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20) only. Flags ride
-    // in r9: rcx is clobbered with the return RIP by `syscall`.
-    if (regs.r9 & (34 as u64)) != (34 as u64) {
+    // Flags ride in r9: rcx is clobbered with the return RIP by
+    // `syscall`. MAP_PRIVATE (0x02) is required. With
+    // MAP_ANONYMOUS (0x20) the mapping is eager zero pages (T39);
+    // without it this is a file mapping (T86): fd in r10, offset
+    // in r8, pages faulted in lazily from the VFS file (private:
+    // writes never reach the file). MAP_SHARED is rejected.
+    if (regs.r9 & (2 as u64)) == (0 as u64) {
         return sys_fail(22 as u64)
+    }
+    let anon: bool = (regs.r9 & (32 as u64)) != (0 as u64)
+    mut file_entry: i64 = -1 as i64
+    if anon == false {
+        if (regs.r9 & (1 as u64)) != (0 as u64) {
+            return sys_fail(22 as u64)
+        }
+        if (regs.r8 & (4095 as u64)) != (0 as u64) {
+            return sys_fail(22 as u64)
+        }
+        if (regs.r8 >> (12 as u64)) >= (67108864 as u64) {
+            return sys_fail(22 as u64)
+        }
+        file_entry = vfs_fd_entry(regs.r10)
+        if file_entry < (0 as i64) {
+            return sys_fail(9 as u64)
+        }
     }
     let base: u64 = sys_arena_base(idx, true)
     let limit: u64 = base + (8388608 as u64)
@@ -412,6 +433,19 @@ act sys_do_mmap(regs: @SysRegs) -> u64 {
     }
     mut done: u64 = 0 as u64
     let npages: u64 = bytes / (4096 as u64)
+    if anon == false {
+        // File mapping (T86): install lazy tag-7 PTEs; pages are
+        // faulted in from the VFS file on first touch (cpu.vl
+        // sched_demand_fault_in), zero-filled past EOF.
+        loop done < npages {
+            vmm_map_lazy_vfs_file(va + done * (4096 as u64), file_entry as u64, (regs.r8 >> (12 as u64)) + done, fl)
+            done += 1
+        }
+        if va + bytes > bump {
+            sys_cur_set(sched_mmap_cur_base(), idx, va + bytes)
+        }
+        return va
+    }
     mut okm: bool = true
     loop done < npages {
         let pa: u64 = pmm_alloc_page()

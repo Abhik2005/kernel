@@ -1,0 +1,68 @@
+// user_filemap.vl — file-backed mmap user program (ROADMAP T86).
+//
+// Runs as a launched thread (mmap arena 0x38000000 + idx*8MiB).
+// Opens HELLO.TXT, maps it PROT_READ and verifies the content
+// faulted in from disk; maps it PROT_WRITE privately, scribbles,
+// munmaps and verifies via read() that the file is unchanged;
+// maps USER_B.ELF at offset 4096 and compares against a streamed
+// read; a page past EOF reads back zero; bad fd and unaligned
+// offset are refused. Exits 90 (91..99 per check).
+use "userlib.vl"
+
+act _start() -> void {
+    let arena: u64 = 0x38800000 as u64
+    let fd: i64 = sys_open("HELLO.TXT", 9 as u64)
+    check(fd >= (0 as i64), 91 as u64)
+    let m1: u64 = sys_mmap_file(0 as u64, 4096 as u64, 1 as u64, fd as u64, 0 as u64)
+    check(m1 == arena, 92 as u64)
+    check(volatile_read(m1 as @u8) == ('h' as u8), 93 as u64)
+    check(volatile_read((m1 + (14 as u64)) as @u8) == ('\n' as u8), 93 as u64)
+    let m2: u64 = sys_mmap_file(0 as u64, 4096 as u64, 3 as u64, fd as u64, 0 as u64)
+    check(m2 == arena + (4096 as u64), 94 as u64)
+    volatile_write(m2 as @u8, 'X' as u8)
+    check(volatile_read(m2 as @u8) == ('X' as u8), 95 as u64)
+    let mu2: u64 = sys_munmap(m2, 4096 as u64)
+    check(mu2 == (0 as u64), 95 as u64)
+    // Private write must not reach the file: fd position is still
+    // 0 (mmap does not move it), so read back the original bytes.
+    mut buf: [16]u8
+    let n: u64 = sys_read(fd, @buf[0], 15 as u64)
+    check(n == (15 as u64), 96 as u64)
+    check(buf[0] == ('h' as u8), 96 as u64)
+    // Offset mapping vs streamed read of USER_B.ELF page 1.
+    let fd2: i64 = sys_open("USER_B.ELF", 10 as u64)
+    check(fd2 >= (0 as i64), 97 as u64)
+    mut skip: [512]u8
+    mut got: u64 = 0 as u64
+    loop got < (4096 as u64) {
+        let r: u64 = sys_read(fd2, @skip[0], 512 as u64)
+        check(r == (512 as u64), 97 as u64)
+        got += r
+    }
+    mut pagebuf: [512]u8
+    let r2: u64 = sys_read(fd2, @pagebuf[0], 512 as u64)
+    check(r2 == (512 as u64), 97 as u64)
+    let m3: u64 = sys_mmap_file(0 as u64, 4096 as u64, 1 as u64, fd2 as u64, 4096 as u64)
+    check(m3 == arena + (8192 as u64), 98 as u64)
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        check(volatile_read((m3 + i) as @u8) == volatile_read((@pagebuf[0] + i) as @u8), 98 as u64)
+        i += 1
+    }
+    // Page entirely past EOF faults in as zeros.
+    let m4: u64 = sys_mmap_file(0 as u64, 4096 as u64, 1 as u64, fd as u64, 4096 as u64)
+    check(m4 == arena + (12288 as u64), 99 as u64)
+    check(volatile_read(m4 as @u8) == (0 as u8), 99 as u64)
+    check(volatile_read((m4 + (4095 as u64)) as @u8) == (0 as u8), 99 as u64)
+    // Refusals: bogus fd, unaligned offset.
+    let badfd: u64 = sys_mmap_file(0 as u64, 4096 as u64, 1 as u64, 999 as u64, 0 as u64)
+    check(badfd == ((0 as u64) - (1 as u64)), 99 as u64)
+    let badalign: u64 = sys_mmap_file(0 as u64, 4096 as u64, 1 as u64, fd as u64, 512 as u64)
+    check(badalign == ((0 as u64) - (1 as u64)), 99 as u64)
+    let mu1: u64 = sys_munmap(m1, 4096 as u64)
+    check(mu1 == (0 as u64), 99 as u64)
+    sys_close(fd)
+    sys_close(fd2)
+    user_puts("user_filemap ok\n")
+    sys_exit(90 as u64)
+}

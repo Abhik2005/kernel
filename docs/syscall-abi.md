@@ -43,7 +43,7 @@ NUL-termination-dependent, capped at 23 bytes for VFS names.
 | 19 | waitpid | pid=rdi, status=rsi, opts=rdx | pid / 0 | WNOHANG=1, WUNTRACED=2; reaps |
 | 20 | sigaction | signo=rdi, act=rsi, oact=rdx | 0 | lite struct {handler, flags, restorer, mask} |
 | 21 | brk | addr=rdi | new brk | per-thread heap arena 8 MiB |
-| 22 | mmap | addr=rdi, len=rsi, prot=rdx, flags=r9 | ptr | MAP_PRIVATE\|MAP_ANON only |
+| 22 | mmap | addr=rdi, len=rsi, prot=rdx, flags=r9, fd=r10, off=r8 | ptr | anon (MAP_ANON) eager, or file (T86): MAP_PRIVATE only, VFS fd, page-aligned offset, demand-faulted pages, zero past EOF; MAP_SHARED rejected |
 | 23 | munmap | addr=rdi, len=rsi | 0 | mmap arena only |
 | 24 | socket | domain=rdi, type=rsi, proto=rdx | fd (100+) | AF_INET; SOCK_DGRAM=UDP, SOCK_RAW=ICMP |
 | 25 | bind | fd=rdi, sockaddr=rsi, len=rdx | 0 | sockaddr_in (16 B) |

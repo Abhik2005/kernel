@@ -471,6 +471,61 @@ act vfs_name_eq_buf(idx: u64, buf: @u8, len: u64) -> bool {
     return volatile_read((base + len) as @u8) == (0 as u8)
 }
 
+// Kernel-space fd (user fd - 3) -> directory entry index, or -1
+// when the slot is closed or the entry is a directory. Used by
+// file-backed mmap (T86) to resolve the mapping target.
+view act vfs_fd_entry(fd: u64) -> i64 {
+    if fd < (3 as u64) or fd > (10 as u64) {
+        return -1 as i64
+    }
+    let fds: @u64 = vfs_fds_base() as @u64
+    let entry_idx: u64 = volatile_read(fds + (((fd - (3 as u64)) * (2 as u64)) as i32))
+    if entry_idx == ((0 as u64) - (1 as u64)) or entry_idx >= vfs_entry_count() {
+        return -1 as i64
+    }
+    if (vfs_entry_u32(entry_idx, 32 as u64) & (2 as u32)) != (0 as u32) {
+        return -1 as i64
+    }
+    return entry_idx as i64
+}
+
+// Read 4096 bytes of file `entry` starting at page `page` into
+// dst (a physical PMM page), zero-filling past EOF. Backs the
+// demand fault-in of file-backed mappings (T86): VELFS files are
+// contiguous extents, so a file page is 8 consecutive sectors.
+view act vfs_file_page(entry: u64, page: u64, dst: u64) -> bool {
+    if entry >= vfs_entry_count() {
+        return false
+    }
+    mut i: u64 = 0 as u64
+    loop i < (4096 as u64) {
+        volatile_write((dst + i) as @u8, 0 as u8)
+        i += 1
+    }
+    let start: u64 = vfs_entry_u32(entry, 24 as u64) as u64
+    let size: u64 = vfs_entry_u32(entry, 28 as u64) as u64
+    let off: u64 = page * (4096 as u64)
+    if off >= size {
+        return true
+    }
+    mut avail: u64 = (4096 as u64)
+    if avail > size - off {
+        avail = size - off
+    }
+    let secs: u64 = (avail + (511 as u64)) / (512 as u64)
+    if blk_read(((g_vfs_base + start + (off / (512 as u64))) as u32), dst, (secs * (512 as u64)) as u32) == false {
+        return false
+    }
+    // Zero anything past the valid bytes (the final sector read
+    // may have pulled in bytes beyond EOF from the next extent).
+    mut j: u64 = avail
+    loop j < (4096 as u64) {
+        volatile_write((dst + j) as @u8, 0 as u8)
+        j += 1
+    }
+    return true
+}
+
 view act vfs_open_buf(buf: @u8, len: u64) -> i64 {
     if g_vfs_ok == false {
         return -1 as i64

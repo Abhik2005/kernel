@@ -96,7 +96,16 @@ view act sys_brk(addr: u64) -> u64 {
 
 view act sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
     mut rax: u64 = 22 as u64
-    asm("mov %5, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(addr), "S"(len), "d"(prot), "r"(flags) : "rcx", "r11", "r9", "memory")
+    asm("mov %5, %%r9\n\tmov $0, %%r10\n\tmov $0, %%r8\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(addr), "S"(len), "d"(prot), "r"(flags) : "rcx", "r11", "r9", "r10", "r8", "memory")
+    return rax
+}
+
+// File-backed mmap (T86): MAP_PRIVATE file mapping of fd at page-
+// aligned offset; fd rides in r10, offset in r8 (r9 = flags).
+view act sys_mmap_file(addr: u64, len: u64, prot: u64, fd: u64, offset: u64) -> u64 {
+    mut rax: u64 = 22 as u64
+    let flags: u64 = 2 as u64
+    asm("mov %5, %%r9\n\tmov %6, %%r10\n\tmov %7, %%r8\n\tsyscall" : "=a"(rax) : "a"(rax), "D"(addr), "S"(len), "d"(prot), "r"(flags), "r"(fd), "r"(offset) : "rcx", "r11", "r9", "r10", "r8", "memory")
     return rax
 }
 

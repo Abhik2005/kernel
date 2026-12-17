@@ -446,7 +446,9 @@ risk present today, **P1** = required for maturity, **P2** = robustness/polish.
   arenas (heap 0x30000000+idx*8MiB lazy demand-zero, mmap
   0x38000000+idx*8MiB eager), GAS per-thread cursors cleared on
   reap. Verified by `userheap` case incl. exact PMM restore.
-  Residuals: mmap is anonymous-only (no file mappings), bump
+  Residuals: mmap file mappings landed in T86 (2026-12-17,
+  demand-faulted VFS pages, private writes copy-on-fault);
+  bump
   allocator never reuses VA, no MAP_SHARED/GROWSDOWN.*
 - ~~**7.5 [P1] Loader loads by hardcoded LBA/size words**, not by filename
   through the VFS (dynamic loading is future work); sizes live in
