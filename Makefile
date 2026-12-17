@@ -13,7 +13,7 @@ endif
 VELO      ?= /c/projects/easylang/bin/velo.exe
 CROSS     ?= x86_64-elf-gcc
 OBJCOPY   ?= objcopy
-VELO_CFLAGS += -mcmodel=kernel -fno-pie -mno-red-zone -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -mno-sse -mno-mmx -mno-sse2
+VELO_CFLAGS += -mcmodel=kernel -fno-pie -mno-red-zone -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -mno-sse -mno-mmx -mno-sse2 -mno-bmi -mno-bmi2
 export VELO_CFLAGS
 VELO_LDFLAGS += -no-pie -Wl,-z,noexecstack
 export VELO_LDFLAGS
@@ -93,7 +93,7 @@ build/cpu_data.o: src/arch/x86_64/cpu_data.S
 	$(CROSS) -c $< -o $@
 
 build/panic.o: panic.c
-	$(CROSS) -mcmodel=kernel -fno-pie -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -ffreestanding -nostdlib -c $< -o $@
+	$(CROSS) -mcmodel=kernel -fno-pie -mno-bmi -mno-bmi2 -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -ffreestanding -nostdlib -c $< -o $@
 
 # panic_test.vl is a standalone TU (own serial acts, no cpu.vl):
 # link only boot.o+panic.o — isr.o would need isr_dispatch.
