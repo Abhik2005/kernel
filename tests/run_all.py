@@ -597,7 +597,8 @@ def case_smpboot():
     # APs online from MADT topology, shell still launches on BSP.
     ensure_disk()
     extra = ["-smp", "4",
-             "-drive", f"file={DISK},format=raw,if=ide,index=0"]
+             "-drive", f"file={DISK},format=raw,if=ide,index=0",
+             "-d", "int,cpu_reset", "-D", str(BUILD / "qemu_smpboot_int.err")]
     return run_and_assert(
         "smpboot", "kernel.elf", extra, "tick 1000", 90,
         lambda t: [
