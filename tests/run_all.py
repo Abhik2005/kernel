@@ -1285,9 +1285,13 @@ def case_spawn():
 def case_baremetal():
     # T60: stock kernel on the plain qemu64 CPU model (no
     # NXE/SMEP/SMAP — CPUID gates in boot.S must keep it booting).
+    # -d int,cpu_reset captures the fault vector/RIP if the guest
+    # dies early (CI-only failure mode, T90 follow-up) into
+    # build/qemu_baremetal_int.err (dumped on failure below).
     ensure_disk()
     extra = ["-cpu", "qemu64",
-             "-drive", f"file={DISK},format=raw,if=ide,index=0"]
+             "-drive", f"file={DISK},format=raw,if=ide,index=0",
+             "-d", "int,cpu_reset", "-D", str(BUILD / "qemu_baremetal_int.err")]
     return run_and_assert(
         "baremetal", "kernel.elf", extra, "tick 1000", 90,
         lambda t: [
@@ -1660,6 +1664,13 @@ def main(argv):
                     print(f"    qemu[{name}] stderr:")
                     for ln in err:
                         print(f"      {ln}")
+                intlog = BUILD / f"qemu_{name}_int.err"
+                if intlog.exists():
+                    il = intlog.read_bytes().decode("ascii", "replace").splitlines()[-25:]
+                    if il:
+                        print(f"    qemu[{name}] int-log tail:")
+                        for ln in il:
+                            print(f"      {ln}")
             except Exception:
                 pass
     print(f"\n{len(selected) - failures}/{len(selected)} cases passed")
