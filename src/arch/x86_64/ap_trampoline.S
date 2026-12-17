@@ -33,18 +33,46 @@ ap_blob9k_start:
 	.globl ap_blob9k_end
 ap_blob9k_end:
 
+	.align 8
+	.globl ap_bloba_start
+ap_bloba_start:
+	.incbin "build/ap_bloba.bin"
+	.globl ap_bloba_end
+ap_bloba_end:
+
+	.align 8
+	.globl ap_blobb_start
+ap_blobb_start:
+	.incbin "build/ap_blobb.bin"
+	.globl ap_blobb_end
+ap_blobb_end:
+
+	.align 8
+	.globl ap_blobc_start
+ap_blobc_start:
+	.incbin "build/ap_blobc.bin"
+	.globl ap_blobc_end
+ap_blobc_end:
+
+	.align 8
+	.globl ap_blobd_start
+ap_blobd_start:
+	.incbin "build/ap_blobd.bin"
+	.globl ap_blobd_end
+ap_blobd_end:
+
 	.section .bss
 	.align 16
 	.globl ap_stacks
 ap_stacks:
-	.space 49152                  /* 3 stacks x 16 KiB (AP1..AP3) */
+	.space 114688                 /* 7 stacks x 16 KiB (AP1..AP7, T88) */
 	.globl ap_stack_top
 ap_stack_top:
 
 	.align 16
 	.globl ap_online_flags
 ap_online_flags:
-	.space 32
+	.space 64                     /* 8 CPUs x u64 (T88) */
 
 	.text
 	.globl ap_stacks_base

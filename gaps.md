@@ -534,10 +534,17 @@ risk present today, **P1** = required for maturity, **P2** = robustness/polish.
 
 ## 9. SMP
 
-- **9.1 [P0] At most 2 CPUs tested; structures sized for 4.** Per-CPU
+- ~~**9.1 [P0] At most 2 CPUs tested; structures sized for 4.** Per-CPU
   arrays are 4-entry; a 3rd+ AP would share the single trampoline
   stack/slots (entry/CR3/stack/IDT/TSS patch slots are global) and
-  collide. Done = per-AP slot/stack arrays indexed by APIC id.
+  collide. Done = per-AP slot/stack arrays indexed by APIC id.~~
+  **Resolved (T7/T71/T88, 2026-12-12/17):** per-AP trampoline
+  pages/stacks/slots (T7), `-smp 4` case (T71), and full 8-CPU
+  widening (T88): scheduler per-CPU arrays, GDT (21 entries x8),
+  IDT copies, TSS/IST stacks, GS scratch all sized 8; trampolines
+  at 0x7000..0xd000; `smp8` case brings AP1..AP7 online.
+  Residual: LAPIC ids used directly as indices (assumes
+  contiguous 0..7; see 9.2).
 - **9.2 [P1] APIC ids assumed small/contiguous (<4) and <255.** No x2APIC,
   no MADT-discovered topology, no CPU hotplug/offline.
   *Partially resolved (T16, 2026-12-12): topology discovered from MADT

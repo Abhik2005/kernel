@@ -54,6 +54,14 @@ extern act ist_df_top2() -> u64
 extern act ist_pf_top2() -> u64
 extern act ist_df_top3() -> u64
 extern act ist_pf_top3() -> u64
+extern act ist_df_top4() -> u64
+extern act ist_pf_top4() -> u64
+extern act ist_df_top5() -> u64
+extern act ist_pf_top5() -> u64
+extern act ist_df_top6() -> u64
+extern act ist_pf_top6() -> u64
+extern act ist_df_top7() -> u64
+extern act ist_pf_top7() -> u64
 extern act sched_enabled_ptr() -> u64
 extern act tss1_base() -> u64
 extern act ist_df_top1() -> u64
@@ -221,22 +229,22 @@ act gdt_set_tss(idx: i32, base: u64) -> void {
     gdt_write_tss_desc(gdt_table_base() + (idx as u64) * (8 as u64), base)
 }
 
-// Build per-CPU GDT copies 1..3 from the copy-0 template (T24):
+// Build per-CPU GDT copies 1..7 from the copy-0 template (T24/T88):
 // every TSS descriptor in copy c is patched to TSS struct c, so
 // any ltr inside copy c loads the right per-CPU TSS and the TSS
 // busy bit never aliases across CPUs.
 act gdt_build_copies() -> void {
     let base0: u64 = gdt_table_base()
     mut c: u64 = 1 as u64
-    loop c < (4 as u64) {
-        let dst: u64 = base0 + c * (104 as u64)
+    loop c < (8 as u64) {
+        let dst: u64 = base0 + c * (168 as u64)
         mut i: u64 = 0 as u64
-        loop i < (13 as u64) {
+        loop i < (21 as u64) {
             volatile_write((dst + i * (8 as u64)) as @u64, volatile_read((base0 + i * (8 as u64)) as @u64))
             i += 1
         }
         mut d: u64 = 0 as u64
-        loop d < (4 as u64) {
+        loop d < (8 as u64) {
             gdt_write_tss_desc(dst + ((5 as u64) + d * (2 as u64)) * (8 as u64), tss_base() + c * (104 as u64))
             d += 1
         }
@@ -855,7 +863,7 @@ view act sched_idle_hlt_count(cpu: u64) -> u64 {
 act sched_idle_init() -> void {
     let il: act() -> void = sched_idle_loop
     mut cpu: u64 = 0 as u64
-    loop cpu < (4 as u64) {
+    loop cpu < (8 as u64) {
         let top: u64 = sched_idle_stacks_base() + (cpu + (1 as u64)) * (16384 as u64)
         volatile_write((top - (16384 as u64)) as @u64, stk_magic())
         let frame_addr: u64 = top - (176 as u64)
@@ -884,7 +892,7 @@ view act sched_init(nthreads: u64) -> void {
     g_sched_quantum = 50 as u64
     let sentinel: u64 = 9999 as u64 // idle sentinel (T21): unowned CPUs start in idle
     mut cpu: u64 = 0 as u64
-    loop cpu < (4 as u64) {
+    loop cpu < (8 as u64) {
         volatile_write((sched_cpu_current_base() + cpu * (8 as u64)) as @u64, sentinel)
         volatile_write((sched_cpu_next_base() + cpu * (8 as u64)) as @u64, 0 as u64)
         volatile_write((sched_cpu_switch_base() + cpu * (8 as u64)) as @u64, 0 as u64)
@@ -929,8 +937,8 @@ view act sched_switch_to(idx: u64) -> void {
 // ap_gdt_limit_slot +0x240). BSP calls this per AP before SIPI so
 // the blob can lgdt its per-CPU GDT copy in long mode (T24).
 view act sched_ap_gdt_slot(tramp: u64, apidx: u64) -> void {
-    volatile_write((tramp + (0x238 as u64)) as @u64, gdt_table_base() + apidx * (104 as u64))
-    volatile_write((tramp + (0x240 as u64)) as @u64, 103 as u64)
+    volatile_write((tramp + (0x238 as u64)) as @u64, gdt_table_base() + apidx * (168 as u64))
+    volatile_write((tramp + (0x240 as u64)) as @u64, 167 as u64)
     volatile_write((tramp + (0x258 as u64)) as @u64, entry_scratch_base() + apidx * (64 as u64))
 }
 
@@ -943,7 +951,7 @@ view act sched_fault_kills() -> u64 {
     let base: @u64 = sched_cpu_faultkills_base() as @u64
     mut total: u64 = 0 as u64
     mut c: u64 = 0 as u64
-    loop c < (4 as u64) {
+    loop c < (8 as u64) {
         total += volatile_read(base + (c as i32))
         c += 1
     }
@@ -1046,7 +1054,7 @@ act sched_reap_one_locked(idx: u64) -> bool {
         return false
     }
     mut c: u64 = 0 as u64
-    loop c < (4 as u64) {
+    loop c < (8 as u64) {
         if volatile_read((sched_cpu_current_base() + c * (8 as u64)) as @u64) == idx {
             return false
         }
@@ -2247,14 +2255,14 @@ act gs_set_base(addr: u64) -> void {
 view act cpu_install() -> void {
     volatile_write(sched_stack_bottom(0 as u64) as @u64, stk_magic())
     gs_set_base(entry_scratch_base() + lapic_id() * (64 as u64))
-    // GDT: 0 null, 1 kcode64 (0x08), 2 kdata64 (0x10),
-    //      3 udata64 (0x18), 4 ucode64 (0x20), 5-6 TSS0 (0x28),
-    //      7-8 TSS1 (0x38), 9-10 TSS2 (0x48), 11-12 TSS3 (0x58).
+    // GDT (21 entries): 0 null, 1 kcode64 (0x08), 2 kdata64 (0x10),
+    //      3 udata64 (0x18), 4 ucode64 (0x20), then TSS pairs at
+    //      entries 5+2c (selector 0x28+16c) for c=0..7 (T88).
     // User data BEFORE user code: SYSRET derives SS from the STAR
     // field base (SS = base+8, CS = base+16), so data must precede
     // code in the GDT for sysret to land on valid descriptors (M19).
-    // Per-CPU copies (T24): copy0 (template, BSP) + copies 1..3 for
-    // AP adoption; every TSS descriptor in copy c points at TSS
+    // Per-CPU copies (T24/T88): copy0 (template, BSP) + copies 1..7
+    // for AP adoption; every TSS descriptor in copy c points at TSS
     // struct c, so the selector layout is identical on every CPU.
     gdt_set(0, 0 as u8, 0 as u16)
     gdt_set(1, 0x9A as u8, 0x0020 as u16)
@@ -2265,8 +2273,12 @@ view act cpu_install() -> void {
     gdt_set_tss(7, tss_base() + (104 as u64))
     gdt_set_tss(9, tss_base() + (208 as u64))
     gdt_set_tss(11, tss_base() + (312 as u64))
+    gdt_set_tss(13, tss_base() + (416 as u64))
+    gdt_set_tss(15, tss_base() + (520 as u64))
+    gdt_set_tss(17, tss_base() + (624 as u64))
+    gdt_set_tss(19, tss_base() + (728 as u64))
     mut tc: u64 = 0 as u64
-    loop tc < (4 as u64) {
+    loop tc < (8 as u64) {
         let ts: @Tss = (tss_base() + tc * (104 as u64)) as @Tss
         ts.rsp0 = boot_stack_top()
         if tc == (0 as u64) {
@@ -2278,15 +2290,27 @@ view act cpu_install() -> void {
         } else if tc == (2 as u64) {
             ts.ist1 = ist_df_top2()
             ts.ist2 = ist_pf_top2()
-        } else {
+        } else if tc == (3 as u64) {
             ts.ist1 = ist_df_top3()
             ts.ist2 = ist_pf_top3()
+        } else if tc == (4 as u64) {
+            ts.ist1 = ist_df_top4()
+            ts.ist2 = ist_pf_top4()
+        } else if tc == (5 as u64) {
+            ts.ist1 = ist_df_top5()
+            ts.ist2 = ist_pf_top5()
+        } else if tc == (6 as u64) {
+            ts.ist1 = ist_df_top6()
+            ts.ist2 = ist_pf_top6()
+        } else {
+            ts.ist1 = ist_df_top7()
+            ts.ist2 = ist_pf_top7()
         }
         ts.iopb = 104 as u16
         tc += 1
     }
     gdt_build_copies()
-    let gdtr: DescPtr = DescPtr{ limit: 103 as u16, base: gdt_table_base() }
+    let gdtr: DescPtr = DescPtr{ limit: 167 as u16, base: gdt_table_base() }
     load_gdt(@gdtr)
     mut sel: u16 = 0x10 as u16
     asm("mov %w0, %%ds" : : "r"(sel))
@@ -2305,10 +2329,10 @@ view act cpu_install() -> void {
     idt_set(8, stub_addr(8), 1 as u8)
     idt_set(13, stub_addr(13), 2 as u8)
     idt_set(14, stub_addr(14), 2 as u8)
-    // Per-CPU IDT copies 1..3 cloned from the template (T64);
+    // Per-CPU IDT copies 1..7 cloned from the template (T64/T88);
     // APs lidt their own copy via the blob slot.
     mut idc: u64 = 1 as u64
-    loop idc < (4 as u64) {
+    loop idc < (8 as u64) {
         let dst_c: u64 = idt_table_base() + idc * (4096 as u64)
         mut bi: u64 = 0 as u64
         loop bi < (4096 as u64) {

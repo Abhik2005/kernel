@@ -36,17 +36,17 @@ sched_table:
 	.align 16
 	.globl sched_cpu_current
 sched_cpu_current:
-	.space 32                     /* 4 CPUs x u64 thread index */
+	.space 64                     /* 8 CPUs x u64 thread index (T88) */
 
 	.align 16
 	.globl sched_cpu_next
 sched_cpu_next:
-	.space 32
+	.space 64
 
 	.align 16
 	.globl sched_cpu_switch
 sched_cpu_switch:
-	.space 32
+	.space 64
 
 	.align 16
 	.globl sched_thread_cpu
@@ -56,17 +56,17 @@ sched_thread_cpu:
 	.align 16
 	.globl sched_cpu_slice
 sched_cpu_slice:
-	.space 32                     /* per-CPU quantum slice counter (T2) */
+	.space 64                     /* per-CPU quantum slice counter (T2/T88) */
 
 	.align 16
 	.globl sched_cpu_tick
 sched_cpu_tick:
-	.space 32                     /* per-CPU timer tick counter (T2) */
+	.space 64                     /* per-CPU timer tick counter (T2/T88) */
 
 	.align 16
 	.globl sched_cpu_faultkills
 sched_cpu_faultkills:
-	.space 32                     /* per-CPU fault-kill counter (T9) */
+	.space 64                     /* per-CPU fault-kill counter (T9/T88) */
 
 	.align 16
 sched_stack1_mem:
@@ -116,17 +116,17 @@ sched_stack7_top:
 	.align 16
 	.globl sched_idle_stacks
 sched_idle_stacks:
-	.space 65536
+	.space 131072
 
 	.align 16
 	.globl sched_idle_rsp
 sched_idle_rsp:
-	.space 32                     /* 4 CPUs x u64 saved idle rsp */
+	.space 64                     /* 8 CPUs x u64 saved idle rsp (T88) */
 
 	.align 16
 	.globl sched_idle_hlts
 sched_idle_hlts:
-	.space 32                     /* 4 CPUs x u64 idle hlt wake counter */
+	.space 64                     /* 8 CPUs x u64 idle hlt wake counter (T88) */
 
 	.align 16
 	.globl sched_exit_codes

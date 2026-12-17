@@ -12,12 +12,12 @@
 	.align 16
 	.globl gdt_table
 gdt_table:
-	.space 416                    /* 4 per-CPU copies x 104B (13 entries, T24); copy0 = template/BSP */
+	.space 1344                   /* 8 per-CPU copies x 168B (21 entries, T88); copy0 = template/BSP */
 
 	.align 16
 	.globl idt_table
 idt_table:
-	.space 16384                  /* 4 per-CPU copies x 4096 (T64) */
+	.space 32768                  /* 8 per-CPU copies x 4096 (T64/T88) */
 
 	.align 16
 	.globl tss_struct
@@ -31,6 +31,18 @@ tss2_struct:
 	.space 104
 	.globl tss3_struct
 tss3_struct:
+	.space 104
+	.globl tss4_struct
+tss4_struct:
+	.space 104
+	.globl tss5_struct
+tss5_struct:
+	.space 104
+	.globl tss6_struct
+tss6_struct:
+	.space 104
+	.globl tss7_struct
+tss7_struct:
 	.space 104
 
 	.align 16
@@ -84,6 +96,55 @@ ist_pf_stack3_mem:
 	.space 16384
 	.globl ist_pf_stack3_top
 ist_pf_stack3_top:
+
+	/* Per-CPU IST stacks for CPU4..CPU7 (T88) */
+	.align 16
+ist_df_stack4_mem:
+	.space 16384
+	.globl ist_df_stack4_top
+ist_df_stack4_top:
+
+	.align 16
+ist_pf_stack4_mem:
+	.space 16384
+	.globl ist_pf_stack4_top
+ist_pf_stack4_top:
+
+	.align 16
+ist_df_stack5_mem:
+	.space 16384
+	.globl ist_df_stack5_top
+ist_df_stack5_top:
+
+	.align 16
+ist_pf_stack5_mem:
+	.space 16384
+	.globl ist_pf_stack5_top
+ist_pf_stack5_top:
+
+	.align 16
+ist_df_stack6_mem:
+	.space 16384
+	.globl ist_df_stack6_top
+ist_df_stack6_top:
+
+	.align 16
+ist_pf_stack6_mem:
+	.space 16384
+	.globl ist_pf_stack6_top
+ist_pf_stack6_top:
+
+	.align 16
+ist_df_stack7_mem:
+	.space 16384
+	.globl ist_df_stack7_top
+ist_df_stack7_top:
+
+	.align 16
+ist_pf_stack7_mem:
+	.space 16384
+	.globl ist_pf_stack7_top
+ist_pf_stack7_top:
 
 	/* PMM bitmap (ROADMAP M4): 131072 bytes = 1048576 pages = 4 GiB managed (T30) */
 	.align 16
@@ -474,7 +535,7 @@ log_line_cur_base:
 	.align 64
 	.globl entry_scratch
 entry_scratch:
-	.space 256
+	.space 512                   /* 8 CPUs x 64B (T88) */
 
 	.globl entry_scratch_base
 	.type entry_scratch_base, @function
@@ -529,6 +590,54 @@ ist_df_top3:
 	.type ist_pf_top3, @function
 ist_pf_top3:
 	movabs $ist_pf_stack3_top, %rax
+	ret
+
+	.globl ist_df_top4
+	.type ist_df_top4, @function
+ist_df_top4:
+	movabs $ist_df_stack4_top, %rax
+	ret
+
+	.globl ist_pf_top4
+	.type ist_pf_top4, @function
+ist_pf_top4:
+	movabs $ist_pf_stack4_top, %rax
+	ret
+
+	.globl ist_df_top5
+	.type ist_df_top5, @function
+ist_df_top5:
+	movabs $ist_df_stack5_top, %rax
+	ret
+
+	.globl ist_pf_top5
+	.type ist_pf_top5, @function
+ist_pf_top5:
+	movabs $ist_pf_stack5_top, %rax
+	ret
+
+	.globl ist_df_top6
+	.type ist_df_top6, @function
+ist_df_top6:
+	movabs $ist_df_stack6_top, %rax
+	ret
+
+	.globl ist_pf_top6
+	.type ist_pf_top6, @function
+ist_pf_top6:
+	movabs $ist_pf_stack6_top, %rax
+	ret
+
+	.globl ist_df_top7
+	.type ist_df_top7, @function
+ist_df_top7:
+	movabs $ist_df_stack7_top, %rax
+	ret
+
+	.globl ist_pf_top7
+	.type ist_pf_top7, @function
+ist_pf_top7:
+	movabs $ist_pf_stack7_top, %rax
 	ret
 
 	.extern kernel_stack_top

@@ -942,6 +942,19 @@ evidence line, and strike the gap(s) in `gaps.md`.
   sequence verified kernel-side at NA/NB/DEEP.TXT. Also fixed
   host_check order dependence (validates a freshly generated
   image, not the suite-mutated build/disk.img).
+- [x] **T88. SMP beyond 4 CPUs (8-CPU bring-up)** (gaps 9.1) ✅ 2026-12-17
+  Per-CPU structures widened 4 -> 8: scheduler arrays
+  (current/next/switch/slice/tick/faultkills, idle rsp/hlts,
+  idle stacks 8x16KiB), GDT (21 entries x 8 copies, TSS
+  descriptors for CPUs 4-7, limit 167), IDT copies x8, TSS
+  structs x8 contiguous, IST DF/PF stacks x8, GS entry scratch
+  x8. AP trampolines extended to pages 0xa000-0xd000 (7 AP
+  stacks, 8 online flags). cpu_install/sched_init/idle-init/
+  fault-kills/reap loops widened to 8. New `smp8` case
+  (-smp 8: AP1..AP7 online from pages 0x7000..0xd000).
+  Residual: LAPIC ids are still used directly as array indices
+  (contiguous 0..7 on QEMU); sparse real-hardware ids need a
+  MADT id->index map (gap 9.2). Suite 87/87.
 
 ---
 

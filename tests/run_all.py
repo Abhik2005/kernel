@@ -570,6 +570,17 @@ def case_smp4():
         ])
 
 
+def case_smp8():
+    return run_and_assert(
+        "smp8", "smp8_test.elf", ["-smp", "8"], "[smp8] all APs online", 240,
+        lambda t: [
+            ("[ap] online lapic_id=1" in t, "AP1 online (page 0x7000)"),
+            ("[ap] online lapic_id=4" in t, "AP4 online (page 0xa000)"),
+            ("[ap] online lapic_id=7" in t, "AP7 online (page 0xd000)"),
+            ("[smp8] all APs online" in t, "BSP confirmed all 7 APs"),
+        ])
+
+
 def case_userfault():
     ensure_disk()
     extra = ["-drive", f"file={DISK},format=raw,if=ide,index=0"]
@@ -1541,6 +1552,7 @@ CASES = {
     "pmm_smp": case_pmm_smp,
     "smp_multi": case_smp_multi,
     "smp4": case_smp4,
+    "smp8": case_smp8,
     "userfault": case_userfault,
     "grub": case_grub,
     "limine": case_limine,
