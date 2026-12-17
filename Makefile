@@ -12,9 +12,10 @@ SHELL     := C:/msys64/usr/bin/sh.exe
 endif
 VELO      ?= /c/projects/easylang/bin/velo.exe
 CROSS     ?= x86_64-elf-gcc
-VELO_CFLAGS += -mcmodel=kernel -mno-red-zone -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -mno-sse -mno-mmx -mno-sse2
+OBJCOPY   ?= objcopy
+VELO_CFLAGS += -mcmodel=kernel -fno-pie -mno-red-zone -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -mno-sse -mno-mmx -mno-sse2
 export VELO_CFLAGS
-VELO_LDFLAGS += -Wl,-z,noexecstack
+VELO_LDFLAGS += -no-pie -Wl,-z,noexecstack
 export VELO_LDFLAGS
 
 KERNEL_VL := src/kmain.vl
@@ -61,25 +62,25 @@ build/ap_blobd.elf: src/arch/x86_64/ap_blob.S
 	$(CROSS) -nostdlib -static -no-pie -Ttext=0xd000 $< -o $@
 
 build/ap_blob7k.bin: build/ap_blob7k.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_blob8k.bin: build/ap_blob8k.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_blob9k.bin: build/ap_blob9k.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_bloba.bin: build/ap_bloba.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_blobb.bin: build/ap_blobb.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_blobc.bin: build/ap_blobc.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_blobd.bin: build/ap_blobd.elf
-	x86_64-elf-objcopy -O binary $< $@
+	$(OBJCOPY) -O binary $< $@
 
 build/ap_trampoline.o: src/arch/x86_64/ap_trampoline.S build/ap_blob7k.bin build/ap_blob8k.bin build/ap_blob9k.bin build/ap_bloba.bin build/ap_blobb.bin build/ap_blobc.bin build/ap_blobd.bin
 	$(CROSS) -c $< -o $@
@@ -88,7 +89,7 @@ build/cpu_data.o: src/arch/x86_64/cpu_data.S
 	$(CROSS) -c $< -o $@
 
 build/panic.o: panic.c
-	$(CROSS) -mcmodel=kernel -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -ffreestanding -nostdlib -c $< -o $@
+	$(CROSS) -mcmodel=kernel -fno-pie -fstack-protector-strong -mstack-protector-guard=global -mstack-protector-guard-symbol=__stack_chk_guard -ffreestanding -nostdlib -c $< -o $@
 
 # panic_test.vl is a standalone TU (own serial acts, no cpu.vl):
 # link only boot.o+panic.o — isr.o would need isr_dispatch.

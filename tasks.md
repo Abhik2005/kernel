@@ -955,6 +955,23 @@ evidence line, and strike the gap(s) in `gaps.md`.
   Residual: LAPIC ids are still used directly as array indices
   (contiguous 0..7 on QEMU); sparse real-hardware ids need a
   MADT id->index map (gap 9.2). Suite 87/87.
+- [x] **T89. CI fix: Velo bootstrap on Linux** ✅ 2026-12-17
+  First live CI run failed in easylang's bootstrap: its driver
+  converts every '/' in gcc-command paths to '\\'
+  (std/path/path.vl path_to_native, unconditional), so Linux gcc
+  gets `.velo_cache\\main_<hash>.c` and fails; with
+  VELO_TARGET_PLATFORM=linux the _linux stdlib variants also
+  fail codegen (`view let` leaked into C), and the internal
+  determinism check execs `bin\\velo_gen2.exe`. Kernel-side
+  workaround (no upstream patch): scripts/ci/velo_gcc_shim.py
+  first on PATH (rewrites argv backslashes, intercepts
+  gen2/gen3 exec names), VELO_TARGET_PLATFORM=windows,
+  backslash-named verify_*.c symlinks, Makefile -fno-pie flags
+  (Ubuntu gcc PIE default vs -mcmodel=kernel) and $(OBJCOPY)
+  instead of hardcoded x86_64-elf-objcopy. Verified in WSL:
+  bootstrap Gen1->Gen3 SHA-256 MATCH at pinned b839983, kernel
+  build with x86_64-linux-gnu-gcc, kernel_disk+baremetal pass;
+  Windows build unaffected.
 
 ---
 
