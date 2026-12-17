@@ -40,6 +40,7 @@ on:
 jobs:
   build-and-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +49,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 make
+          sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 python3-pil make
 
       - name: Install Velo-on-Linux gcc shim
         run: |
@@ -77,13 +78,13 @@ jobs:
         run: |
           make clean-cache
           make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" all
-          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" build/disk.img build/ring3_test.elf build/elfload_test.elf build/multi_test.elf build/spawn_test.elf build/net_test.elf build/launcher_test.elf build/fuzz_test.elf build/vfsdel_test.elf build/power_test.elf
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" build/disk.img build/ring3_test.elf build/elfload_test.elf build/multi_test.elf build/spawn_test.elf build/net_test.elf build/launcher_test.elf build/fuzz_test.elf build/vfsdel_test.elf build/power_test.elf build/pf_test.elf build/panic_test.elf build/vmm_test.elf build/sched_test.elf build/mutex_test.elf build/thread_test.elf build/idle_test.elf build/demand_test.elf build/fork_test.elf build/filemap_test.elf build/nvme_test.elf build/ahci_test.elf build/vfs_test.elf build/vfsdir_test.elf build/dynload_test.elf build/sig_test.elf build/rtc_test.elf build/pie_test.elf build/dev_test.elf build/fb2_test.elf build/smp_multi_test.elf build/userfault_test.elf
           make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" check
 
       - name: QEMU smoke subset
         working-directory: kernel
         run: |
-          python3 tests/run_all.py kernel_disk baremetal ring3 elfload multi spawn net launcher fuzz vfsdel power smpboot
+          python3 tests/run_all.py kernel_disk baremetal ring3 elfload multi spawn net launcher fuzz vfsdel power smpboot pf panic vmm kbd sched mutex thread idle demand fork filemap nvme nvmeroot ahci vfs vfsdir dynload signals rtc pie dev fb2 smp_multi userfault
 
       - name: Upload QEMU logs on failure
         if: failure()
