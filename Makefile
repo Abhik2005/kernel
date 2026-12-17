@@ -66,25 +66,25 @@ build/ap_blobd.elf: src/arch/x86_64/ap_blob.S
 	$(CROSS) -nostdlib -static -no-pie -Ttext=0xd000 $< -o $@
 
 build/ap_blob7k.bin: build/ap_blob7k.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_blob8k.bin: build/ap_blob8k.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_blob9k.bin: build/ap_blob9k.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_bloba.bin: build/ap_bloba.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_blobb.bin: build/ap_blobb.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_blobc.bin: build/ap_blobc.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_blobd.bin: build/ap_blobd.elf
-	$(OBJCOPY) -O binary $< $@
+	$(OBJCOPY) -O binary -j .text $< $@
 
 build/ap_trampoline.o: src/arch/x86_64/ap_trampoline.S build/ap_blob7k.bin build/ap_blob8k.bin build/ap_blob9k.bin build/ap_bloba.bin build/ap_blobb.bin build/ap_blobc.bin build/ap_blobd.bin
 	$(CROSS) -c $< -o $@
