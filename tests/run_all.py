@@ -1650,7 +1650,7 @@ def main(argv):
             # so failures like a silent baremetal hang are
             # debuggable from CI output alone.
             try:
-                tail = (BUILD / f"serial_{name}.log").read_bytes().decode("ascii", "replace").splitlines()[-15:]
+                tail = (BUILD / f"serial_{name}.log").read_bytes().decode("ascii", "replace").splitlines()[-40:]
                 if tail:
                     print(f"    serial[{name}] tail:")
                     for ln in tail:
