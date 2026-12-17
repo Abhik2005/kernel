@@ -1,0 +1,361 @@
+// nvme.vl — NVMe (NVM Express) polling driver over PCIe (T85).
+//
+// Single admin queue + IO queue 1, one outstanding command at a
+// time, no interrupts (completion polled by phase tag). IO is
+// sector-granular: one 512 B command per sector through a bounce
+// page (PRP1 only, no PRP2 list), the blk layer loops like the
+// virtio-blk backend. The bounce page is required because caller
+// buffers may straddle a page boundary (a lone PRP1 truncates
+// there), following the AHCI driver's pattern. Queue buffers and
+// the Identify buffer are PMM pages (phys == VA under the 4 GiB
+// identity map). Queue depth is 16 entries on every queue (one
+// page each). The BAR0
+// register block is accessed at its physical address, valid while
+// the assigned BAR stays inside the 4 GiB identity map (true for
+// QEMU/SeaBIOS-assigned MMIO and typical firmware windows).
+use "serial.vl"
+use "pci.vl"
+use "../mm/pmm.vl"
+
+mut g_nv_base: u64 = 0 as u64
+mut g_nv_ok: bool = false
+mut g_nv_sectors: u64 = 0 as u64
+mut g_nv_stride: u64 = 4 as u64
+mut g_asq: u64 = 0 as u64
+mut g_acq: u64 = 0 as u64
+mut g_isq: u64 = 0 as u64
+mut g_icq: u64 = 0 as u64
+mut g_ident: u64 = 0 as u64
+mut g_bounce: u64 = 0 as u64
+mut g_atail: u64 = 0 as u64
+mut g_ahead: u64 = 0 as u64
+mut g_aphase: u64 = 1 as u64
+mut g_itail: u64 = 0 as u64
+mut g_ihead: u64 = 0 as u64
+mut g_iphase: u64 = 1 as u64
+mut g_cid: u64 = 0 as u64
+
+view act nvme_present() -> bool {
+    return g_nv_ok
+}
+
+view act nvme_sectors() -> u64 {
+    return g_nv_sectors
+}
+
+act nv_rd32(off: u64) -> u32 {
+    return volatile_read((g_nv_base + off) as @u32)
+}
+
+act nv_wr32(off: u64, v: u32) -> void {
+    volatile_write((g_nv_base + off) as @u32, v)
+}
+
+act nv_rd64(off: u64) -> u64 {
+    return volatile_read((g_nv_base + off) as @u64)
+}
+
+act nv_fence() -> void {
+    asm("mfence" ::: "memory")
+}
+
+// VA -> DMA physical address: identity VAs pass through, higher-
+// half kernel VAs subtract the HH base (same delta as boot.S).
+act nv_phys_of(va: u64) -> u64 {
+    if va >= (0xFFFFFFFF80000000 as u64) {
+        return va - (0xFFFFFFFF80000000 as u64)
+    }
+    return va
+}
+
+act nv_zero_page(pa: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < (512 as u64) {
+        volatile_write((pa + i * (8 as u64)) as @u64, 0 as u64)
+        i += 1
+    }
+}
+
+act nv_next_cid() -> u64 {
+    g_cid += 1
+    if g_cid >= (65536 as u64) {
+        g_cid = 1 as u64
+    }
+    return g_cid
+}
+
+// Zero one 64-byte submission entry at sq+tail.
+act nv_zero_entry(sq: u64, tail: u64) -> u64 {
+    let e: u64 = sq + tail * (64 as u64)
+    mut i: u64 = 0 as u64
+    loop i < (8 as u64) {
+        volatile_write((e + i * (8 as u64)) as @u64, 0 as u64)
+        i += 1
+    }
+    return e
+}
+
+act nv_sq_doorbell(qid: u64, tail: u64) -> void {
+    nv_fence()
+    volatile_write((g_nv_base + (4096 as u64) + qid * (2 as u64) * g_nv_stride) as @u32, tail as u32)
+}
+
+act nv_cq_doorbell(qid: u64, head: u64) -> void {
+    nv_fence()
+    volatile_write((g_nv_base + (4096 as u64) + ((2 as u64) * qid + (1 as u64)) * g_nv_stride) as @u32, head as u32)
+}
+
+// CQE layout (verified against QEMU 11 dumps): DW0/DW1 result,
+// DW2 = sq_head | sq_id<<16, DW3 = cid | status<<16, where the
+// status word's bit 0 is the phase tag and bits[8:1] are the
+// status code (0 = success). Phase starts at 1 and flips on wrap.
+act nv_admin_poll() -> bool {
+    mut guard: u64 = 0 as u64
+    loop guard < (20000000 as u64) {
+        let e: u64 = g_acq + g_ahead * (16 as u64)
+        let dw3: u64 = volatile_read((e + (12 as u64)) as @u32) as u64
+        let status: u64 = dw3 >> (16 as u64)
+        if (status & (1 as u64)) == g_aphase {
+            g_ahead += 1
+            if g_ahead >= (16 as u64) {
+                g_ahead = 0 as u64
+                g_aphase = g_aphase ^ (1 as u64)
+            }
+            nv_cq_doorbell(0 as u64, g_ahead)
+            if (status & ~(1 as u64)) != (0 as u64) {
+                klog_hex64("[nvme] admin error status=", status)
+            }
+            return (status & ~(1 as u64)) == (0 as u64)
+        }
+        guard += 1
+    }
+    serial_write("[nvme] admin completion timeout\r\n")
+    return false
+}
+
+// Poll the IO completion queue (same phase protocol, queue 1).
+act nv_io_poll() -> bool {
+    mut guard: u64 = 0 as u64
+    loop guard < (20000000 as u64) {
+        let e: u64 = g_icq + g_ihead * (16 as u64)
+        let dw3: u64 = volatile_read((e + (12 as u64)) as @u32) as u64
+        let status: u64 = dw3 >> (16 as u64)
+        if (status & (1 as u64)) == g_iphase {
+            g_ihead += 1
+            if g_ihead >= (16 as u64) {
+                g_ihead = 0 as u64
+                g_iphase = g_iphase ^ (1 as u64)
+            }
+            nv_cq_doorbell(1 as u64, g_ihead)
+            if (status & ~(1 as u64)) != (0 as u64) {
+                klog_hex64("[nvme] io error status=", status)
+            }
+            return (status & ~(1 as u64)) == (0 as u64)
+        }
+        guard += 1
+    }
+    serial_write("[nvme] io completion timeout\r\n")
+    return false
+}
+
+// One admin command; nsid/cdw10/cdw11/prp1/prp2 per opcode.
+act nv_admin_cmd(opcode: u8, nsid: u32, cdw10: u32, cdw11: u32, prp1: u64, prp2: u64) -> bool {
+    let e: u64 = nv_zero_entry(g_asq, g_atail)
+    volatile_write(e as @u32, (opcode as u32) | ((nv_next_cid() as u32) << (16 as u32)))
+    volatile_write((e + (4 as u64)) as @u32, nsid)
+    volatile_write((e + (24 as u64)) as @u64, prp1)
+    volatile_write((e + (32 as u64)) as @u64, prp2)
+    volatile_write((e + (40 as u64)) as @u32, cdw10)
+    volatile_write((e + (44 as u64)) as @u32, cdw11)
+    g_atail += 1
+    if g_atail >= (16 as u64) {
+        g_atail = 0 as u64
+    }
+    nv_sq_doorbell(0 as u64, g_atail)
+    return nv_admin_poll()
+}
+
+act nv_copy(dst: u64, src: u64, n: u64) -> void {
+    mut i: u64 = 0 as u64
+    loop i < n {
+        volatile_write((dst + i) as @u8, volatile_read((src + i) as @u8))
+        i += 1
+    }
+}
+
+// One sector-sized IO command (opcode 0x01 write / 0x02 read).
+// Always DMAs through g_bounce (a page-aligned PMM page): caller
+// buffers may straddle a page boundary (e.g. VFS cache slot 6 at
+// page offset 0xf50), where a single PRP1 with PRP2=0 would
+// transfer only up to the boundary and silently truncate.
+act nv_io_sector(opcode: u8, lba: u64, buf: u64) -> bool {
+    let e: u64 = nv_zero_entry(g_isq, g_itail)
+    volatile_write(e as @u32, (opcode as u32) | ((nv_next_cid() as u32) << (16 as u32)))
+    volatile_write((e + (4 as u64)) as @u32, 1 as u32)
+    volatile_write((e + (24 as u64)) as @u64, nv_phys_of(buf))
+    volatile_write((e + (40 as u64)) as @u32, lba as u32)
+    volatile_write((e + (44 as u64)) as @u32, (lba >> (32 as u64)) as u32)
+    // CDW12 NLB = 0 -> one block (512 B with the default LBA format).
+    g_itail += 1
+    if g_itail >= (16 as u64) {
+        g_itail = 0 as u64
+    }
+    nv_sq_doorbell(1 as u64, g_itail)
+    return nv_io_poll()
+}
+
+view act nvme_init() -> bool {
+    if g_nv_ok {
+        return true
+    }
+    mut idx: u64 = 0 as u64
+    mut found: bool = false
+    mut f_idx: u64 = 0 as u64
+    loop idx < (16 as u64) and found == false {
+        let key: u64 = pci_device_key(idx)
+        if key != (0 as u64) {
+            let bus: u32 = ((key >> (16 as u64)) & (0xFF as u64)) as u32
+            let slot: u32 = ((key >> (11 as u64)) & (0x1F as u64)) as u32
+            let fn: u32 = ((key >> (8 as u64)) & (7 as u64)) as u32
+            let classdw: u32 = pci_cfg_read32(bus, slot, fn, (8 as u32))
+            let cls: u32 = classdw >> (24 as u32)
+            let sub: u32 = (classdw >> (16 as u32)) & (255 as u32)
+            let pi: u32 = (classdw >> (8 as u32)) & (255 as u32)
+            if (cls & (255 as u32)) == (1 as u32) and sub == (8 as u32) and pi == (2 as u32) {
+                f_idx = idx
+                found = true
+            }
+        }
+        idx += 1
+    }
+    if found == false {
+        return false
+    }
+    let key2: u64 = pci_device_key(f_idx)
+    let bus2: u32 = ((key2 >> (16 as u64)) & (0xFF as u64)) as u32
+    let slot2: u32 = ((key2 >> (11 as u64)) & (0x1F as u64)) as u32
+    let fn2: u32 = ((key2 >> (8 as u64)) & (7 as u64)) as u32
+    let cmd: u32 = pci_cfg_read16(bus2, slot2, fn2, (4 as u32)) as u32
+    pci_cfg_write16(bus2, slot2, fn2, (4 as u32), (cmd | (6 as u32)) as u16)
+    let base: u64 = pci_device_bar(f_idx, 0 as u64)
+    if base == (0 as u64) or base >= (0x100000000 as u64) {
+        serial_write("[nvme] BAR0 missing/outside identity map\r\n")
+        return false
+    }
+    g_nv_base = base
+    let cap: u64 = nv_rd64(0 as u64)
+    let dstrd: u64 = (cap >> (32 as u64)) & (15 as u64)
+    g_nv_stride = (4 as u64) << dstrd
+    // Controller reset: CC.EN=0, wait CSTS.RDY==0 (bounded).
+    nv_wr32((20 as u64), 0 as u32)
+    mut guard: u64 = 0 as u64
+    loop guard < (10000000 as u64) and (nv_rd32((28 as u64)) & (1 as u32)) != (0 as u32) {
+        guard += 1
+    }
+    if guard >= (10000000 as u64) {
+        serial_write("[nvme] controller reset timeout\r\n")
+        return false
+    }
+    g_asq = pmm_alloc_page()
+    g_acq = pmm_alloc_page()
+    g_isq = pmm_alloc_page()
+    g_icq = pmm_alloc_page()
+    g_ident = pmm_alloc_page()
+    g_bounce = pmm_alloc_page()
+    if g_asq == (0 as u64) or g_acq == (0 as u64) or g_isq == (0 as u64) or g_icq == (0 as u64) or g_ident == (0 as u64) or g_bounce == (0 as u64) {
+        serial_write("[nvme] queue allocation failed\r\n")
+        return false
+    }
+    nv_zero_page(g_asq)
+    nv_zero_page(g_acq)
+    nv_zero_page(g_isq)
+    nv_zero_page(g_icq)
+    nv_zero_page(g_ident)
+    nv_zero_page(g_bounce)
+    // AQA: admin SQ/CQ sizes (0-based) in low/high halves.
+    nv_wr32((36 as u64), (15 as u32) | ((15 as u32) << (16 as u32)))
+    volatile_write((g_nv_base + (40 as u64)) as @u64, g_asq)
+    volatile_write((g_nv_base + (48 as u64)) as @u64, g_acq)
+    nv_fence()
+    // CC: EN=1, CSS=0 (NVM), MPS=0 (4 KiB). Entry-size fields are
+    // log2(bytes): bits 19:16 = IOSQES (6 -> 64 B), bits 23:20 =
+    // IOCQES (4 -> 16 B). (QEMU validates these exact encodings
+    // in Create IO CQ: err_invalid_create_cq_entry_size.)
+    nv_wr32((20 as u64), (1 as u32) | ((6 as u32) << (16 as u32)) | ((4 as u32) << (20 as u32)))
+    guard = 0 as u64
+    loop guard < (10000000 as u64) and (nv_rd32((28 as u64)) & (1 as u32)) == (0 as u32) {
+        guard += 1
+    }
+    if guard >= (10000000 as u64) {
+        serial_write("[nvme] controller enable timeout\r\n")
+        return false
+    }
+    // Identify namespace 1 -> g_ident (NSZE at offset 0).
+    if nv_admin_cmd(0x06 as u8, 1 as u32, 0 as u32, 0 as u32, g_ident, 0 as u64) == false {
+        serial_write("[nvme] identify namespace failed\r\n")
+        return false
+    }
+    g_nv_sectors = volatile_read(g_ident as @u64)
+    if g_nv_sectors == (0 as u64) {
+        serial_write("[nvme] namespace reports zero sectors\r\n")
+        return false
+    }
+    // Delete any IO queues a firmware driver (e.g. iPXE) may have
+    // left on queue 1: QEMU keeps them across a CC disable/enable
+    // cycle, which makes our creates below collide. Errors ignored
+    // (queue absent is fine).
+    let del_sq: bool = nv_admin_cmd(0x00 as u8, 0 as u32, 1 as u32, 0 as u32, 0 as u64, 0 as u64)
+    let del_cq: bool = nv_admin_cmd(0x04 as u8, 0 as u32, 1 as u32, 0 as u32, 0 as u64, 0 as u64)
+    if del_sq == false and del_cq == false {
+        serial_write("[nvme] note: no pre-existing IO queues deleted\r\n")
+    }
+    // Create IO completion queue 1, then IO submission queue 1.
+    if nv_admin_cmd(0x05 as u8, 0 as u32, ((15 as u32) << (16 as u32)) | (1 as u32), 1 as u32, g_icq, 0 as u64) == false {
+        serial_write("[nvme] create IO CQ failed\r\n")
+        return false
+    }
+    if nv_admin_cmd(0x01 as u8, 0 as u32, ((15 as u32) << (16 as u32)) | (1 as u32), (1 as u32) | ((1 as u32) << (16 as u32)), g_isq, 0 as u64) == false {
+        serial_write("[nvme] create IO SQ failed\r\n")
+        return false
+    }
+    g_nv_ok = true
+    klog_dec("[nvme] sectors=", g_nv_sectors)
+    serial_write("[nvme] ready\r\n")
+    return true
+}
+
+view act nvme_read(lba: u32, dst: u64, nbytes: u32) -> bool {
+    if g_nv_ok == false {
+        return false
+    }
+    mut done: u32 = 0 as u32
+    loop done < nbytes {
+        if (lba as u64) + ((done / (512 as u32)) as u64) >= g_nv_sectors {
+            return false
+        }
+        if nv_io_sector(0x02 as u8, (lba as u64) + ((done / (512 as u32)) as u64), g_bounce) == false {
+            return false
+        }
+        nv_copy(dst + (done as u64), g_bounce, 512 as u64)
+        done += 512 as u32
+    }
+    return true
+}
+
+view act nvme_write(lba: u32, src: u64, nbytes: u32) -> bool {
+    if g_nv_ok == false {
+        return false
+    }
+    mut done: u32 = 0 as u32
+    loop done < nbytes {
+        if (lba as u64) + ((done / (512 as u32)) as u64) >= g_nv_sectors {
+            return false
+        }
+        nv_copy(g_bounce, src + (done as u64), 512 as u64)
+        if nv_io_sector(0x01 as u8, (lba as u64) + ((done / (512 as u32)) as u64), g_bounce) == false {
+            return false
+        }
+        done += 512 as u32
+    }
+    return true
+}

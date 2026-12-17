@@ -392,6 +392,11 @@ risk present today, **P1** = required for maturity, **P2** = robustness/polish.
   reset/feature/queue bring-up, polled descriptor-chain sector
   reads/writes (`vblk` case: pattern reads + write round-trip).
   Remaining: AHCI, NVMe, RAM disk, virtio-net (T48).
+  **Update (T68/T85, 2026-12-13/17):** AHCI (blk backend 3, polling
+  DMA), RAM disk (boot-module device), and NVMe
+  (src/drivers/nvme.vl, blk backend 4, polling admin+IO queues
+  through a bounce page; `nvme`/`nvmeroot` cases) landed.
+  Remaining: ATAPI, loop devices.
 - **6.7 [P2] Cache is 8 sectors with round-robin eviction** — thrashing
   on sequential scans; no readahead, no write coalescing beyond sector.
 - **6.8 [P2] VFS reads of reserved-but-unwritten extents return whatever

@@ -899,6 +899,22 @@ evidence line, and strike the gap(s) in `gaps.md`.
   to the actual binary (`b24a24d5…`, easylang `b839983`).
   Evidence: `make check` 78/78 velo checks + host_check 0/0;
   full QEMU suite 83/83.
+- [x] **T85. NVMe driver** (gaps 6.6 residual) ✅ 2026-12-17
+  `src/drivers/nvme.vl`: NVMe over PCIe, polling, one outstanding
+  command. Admin queue (Identify Namespace for capacity, delete
+  stale firmware queues, create IO CQ/SQ 1) + IO queue 1,
+  sector-at-a-time 512 B commands through a bounce page (caller
+  buffers may straddle a page boundary, where a lone PRP1
+  silently truncates — caught by nvmeroot's USER_Q checksum).
+  Wired as blk backend 4 (probe order AHCI → virtio-blk → ATA →
+  NVMe). New `nvme` case (init/identify, pattern reads, HH-VA
+  buffer read, write round-trip, 16-sector transfer, 300-read
+  stress across queue wraps) and `nvmeroot` case (stock kernel
+  mounts VFS + launches shell from NVMe). QEMU gotchas found
+  empirically: CC entry-size fields are bits19:16=IOSQES(6),
+  bits23:20=IOCQES(4) (QEMU validates via
+  err_invalid_create_cq_entry_size); CQEs are DW2=sq_head|sq_id,
+  DW3=cid|status<<16 with phase in status bit 0. Suite 85/85.
 
 ---
 

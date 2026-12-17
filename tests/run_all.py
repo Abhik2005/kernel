@@ -1442,6 +1442,38 @@ def case_ahciroot():
         ])
 
 
+def case_nvme():
+    ensure_blk()
+    extra = ["-drive", f"file={BUILD / 'blk.img'},format=raw,if=none,id=d0",
+             "-device", "nvme,drive=d0,serial=velo0"]
+    return run_and_assert(
+        "nvme", "nvme_test.elf", extra, "[nvme] test halted", 90,
+        lambda t: [
+            ("[nvme] ready" in t, "NVMe init (enable + identify + queues)"),
+            ("[nvme] sectors=8192" in t, "capacity from Identify Namespace"),
+            ("[nvme] reads ok=1" in t, "pattern reads via DMA"),
+            ("[nvme] hhbuf read ok=1" in t, "DMA into higher-half buffer"),
+            ("[nvme] write roundtrip ok=1" in t, "write+readback sector 9"),
+            ("[nvme] multi-sector ok=1" in t, "8192-byte multi-sector transfer"),
+            ("[nvme] stress ok=1" in t, "300 scattered reads across queue wraps"),
+            ("[nvme] test ok=1" in t, "NVMe driver verified"),
+        ])
+
+
+def case_nvmeroot():
+    ensure_disk()
+    extra = ["-drive", f"file={DISK},format=raw,if=none,id=d0",
+             "-device", "nvme,drive=d0,serial=velo0"]
+    return run_and_assert(
+        "nvmeroot", "kernel.elf", extra, "tick 1000", 90,
+        lambda t: [
+            ("[blk] backend=nvme" in t, "NVMe selected as root backend"),
+            ("[vfs] mounted, files=19" in t, "VFS mounted over NVMe"),
+            ("[init] shell thread=" in t, "shell launched from NVMe root"),
+            ("tick 100" in t, "kernel ticking on NVMe root"),
+        ])
+
+
 def case_fork():
     ensure_disk()
     extra = ["-drive", f"file={DISK},format=raw,if=ide,index=0"]
@@ -1551,6 +1583,8 @@ CASES = {
     "shell": case_shell,
     "ahci": case_ahci,
     "ahciroot": case_ahciroot,
+    "nvme": case_nvme,
+    "nvmeroot": case_nvmeroot,
     "fork": case_fork,
 }
 

@@ -2,15 +2,17 @@
 //
 // One dispatch surface (`blk_read`/`blk_write`/`blk_sectors`)
 // over the pluggable backends: 1=ATA PIO, 2=virtio-blk,
-// 3=AHCI (added in Phase 2). `blk_init()` probes in order
-// AHCI → virtio-blk → ATA and accepts the first backend whose
-// VELFS1 superblock validates (via vfs_probe_backend in vfs.vl);
-// selection is sticky for the boot (remounts reuse it).
+// 3=AHCI (added in Phase 2), 4=NVMe (T85). `blk_init()` probes
+// in order AHCI → virtio-blk → ATA → NVMe and accepts the first
+// backend whose VELFS1 superblock validates (via
+// vfs_probe_backend in vfs.vl); selection is sticky for the boot
+// (remounts reuse it).
 // Sector size is 512 everywhere; LBAs are u32 device sectors.
 use "../drivers/serial.vl"
 use "../drivers/ata.vl"
 use "../drivers/virtio_blk.vl"
 use "../drivers/ahci.vl"
+use "../drivers/nvme.vl"
 
 mut g_blk_backend: u64 = 0 as u64
 mut g_blk_sectors: u64 = 0 as u64
@@ -41,6 +43,17 @@ view act blk_read(lba: u32, dst: u64, nbytes: u32) -> bool {
     if g_blk_backend == (3 as u64) {
         return ahci_read(lba, dst, nbytes)
     }
+    if g_blk_backend == (4 as u64) {
+        // NVMe driver is sector-at-a-time; walk the request.
+        mut done: u32 = 0 as u32
+        loop done < nbytes {
+            if nvme_read(((lba as u64) + (done / (512 as u32) as u64)) as u32, dst + (done as u64), 512 as u32) == false {
+                return false
+            }
+            done += 512 as u32
+        }
+        return true
+    }
     return false
 }
 
@@ -60,6 +73,17 @@ view act blk_write(lba: u32, src: u64, nbytes: u32) -> bool {
     }
     if g_blk_backend == (3 as u64) {
         return ahci_write(lba, src, nbytes)
+    }
+    if g_blk_backend == (4 as u64) {
+        // NVMe driver is sector-at-a-time; walk the request.
+        mut done: u32 = 0 as u32
+        loop done < nbytes {
+            if nvme_write(((lba as u64) + (done / (512 as u32) as u64)) as u32, src + (done as u64), 512 as u32) == false {
+                return false
+            }
+            done += 512 as u32
+        }
+        return true
     }
     return false
 }
@@ -103,6 +127,19 @@ act blk_try_ahci() -> bool {
     return true
 }
 
+act blk_try_nvme() -> bool {
+    if nvme_init() == false {
+        return false
+    }
+    let secs: u64 = nvme_sectors()
+    if secs == (0 as u64) {
+        return false
+    }
+    g_blk_backend = 4 as u64
+    g_blk_sectors = secs
+    return true
+}
+
 view act blk_init() -> bool {
     if g_blk_backend != (0 as u64) {
         return true
@@ -117,6 +154,10 @@ view act blk_init() -> bool {
     }
     if blk_try_ata() and vfs_probe_backend() {
         serial_write("[blk] backend=ata\r\n")
+        return true
+    }
+    if blk_try_nvme() and vfs_probe_backend() {
+        serial_write("[blk] backend=nvme\r\n")
         return true
     }
     g_blk_backend = 0 as u64

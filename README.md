@@ -5,8 +5,8 @@ Bare-metal x86_64 kernel written in Velo. Design and phased plan:
 (compiler-upgrade bugfix pass; see `tasks.md`). The stock kernel
 boots to a ring-3 shell (`USER_Q.ELF`) with SMP scheduling, ELF
 loading by filename, COW fork, pipes, and a lite IPv4/UDP/ICMP
-stack; full suite `python tests/run_all.py` = **83/83 PASS**,
-`make check` green (78/78 Velo checks + host_check).
+stack; full suite `python tests/run_all.py` = **85/85 PASS**,
+`make check` green (79/79 Velo checks + host_check).
 
 ## Layout
 
