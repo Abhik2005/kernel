@@ -592,6 +592,23 @@ def case_smp8():
         ])
 
 
+def case_smpboot():
+    # T90: stock kernel brings up APs itself (no test harness code):
+    # APs online from MADT topology, shell still launches on BSP.
+    ensure_disk()
+    extra = ["-smp", "4",
+             "-drive", f"file={DISK},format=raw,if=ide,index=0"]
+    return run_and_assert(
+        "smpboot", "kernel.elf", extra, "tick 1000", 90,
+        lambda t: [
+            ("[smp] AP online lapic_id=1" in t, "AP1 online (stock bring-up)"),
+            ("[smp] AP online lapic_id=2" in t, "AP2 online (stock bring-up)"),
+            ("[smp] AP online lapic_id=3" in t, "AP3 online (stock bring-up)"),
+            ("[smp] APs started=3" in t, "BSP started 3 APs"),
+            ("[init] shell thread=" in t, "shell launched on BSP"),
+        ])
+
+
 def case_userfault():
     ensure_disk()
     extra = ["-drive", f"file={DISK},format=raw,if=ide,index=0"]
@@ -1568,6 +1585,7 @@ CASES = {
     "smp_multi": case_smp_multi,
     "smp4": case_smp4,
     "smp8": case_smp8,
+    "smpboot": case_smpboot,
     "userfault": case_userfault,
     "grub": case_grub,
     "limine": case_limine,

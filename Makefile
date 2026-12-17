@@ -28,8 +28,8 @@ VEL_SRCS  := $(wildcard src/*.vl src/drivers/*.vl src/arch/x86_64/*.vl src/mm/*.
 
 all: build/kernel.elf
 
-build/kernel.elf: $(KERNEL_VL) $(VEL_SRCS) $(ASM_OBJS) build/ring3.o linker.ld
-	$(VELO) build $(KERNEL_VL) $(ASM_OBJS) build/ring3.o --freestanding \
+build/kernel.elf: $(KERNEL_VL) $(VEL_SRCS) $(ASM_OBJS) build/ring3.o build/ap_trampoline.o linker.ld
+	$(VELO) build $(KERNEL_VL) $(ASM_OBJS) build/ring3.o build/ap_trampoline.o --freestanding \
 	    --target x86_64-elf -T linker.ld -o $@
 
 build/boot.o: src/arch/x86_64/boot.S

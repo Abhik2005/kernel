@@ -83,7 +83,7 @@ jobs:
       - name: QEMU smoke subset
         working-directory: kernel
         run: |
-          python3 tests/run_all.py kernel_disk baremetal ring3 elfload multi spawn net launcher fuzz vfsdel power
+          python3 tests/run_all.py kernel_disk baremetal ring3 elfload multi spawn net launcher fuzz vfsdel power smpboot
 
       - name: Upload QEMU logs on failure
         if: failure()

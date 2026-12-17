@@ -851,7 +851,7 @@ act sched_idle_loop() -> void {
 }
 
 view act sched_idle_hlt_count(cpu: u64) -> u64 {
-    if cpu >= (4 as u64) {
+    if cpu >= (8 as u64) {
         return 0 as u64
     }
     return volatile_read((sched_idle_hlt_base() + cpu * (8 as u64)) as @u64)

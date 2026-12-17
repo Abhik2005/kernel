@@ -1,0 +1,206 @@
+// smp.vl — stock-kernel AP bring-up (T90).
+//
+// Starts application processors discovered via ACPI MADT
+// (acpi_cpu_count/acpi_lapic_id) from kmain after sched_init:
+// each AP gets its own trampoline page (0x7000+slot*0x1000 with
+// the matching pre-linked blob from ap_trampoline.o), its own
+// stack from ap_stacks, targeted INIT/SIPI, and the patched
+// entry/CR3/IDT/GDT/GS slots (same protocol as smp8_test).
+// The AP entry (smp_ap_entry) flags itself online, starts its
+// LAPIC timer at the BSP-calibrated rate, enables interrupts
+// and enters the scheduler idle loop; sched_on_timer picks up
+// any thread pinned to that CPU from the first tick.
+// Capped at 8 CPUs (per-CPU structures sized 8, T88); LAPIC ids
+// are used directly as indices, so sparse-id topologies beyond
+// 8 are skipped (gap 9.2 residual).
+use "serial.vl"
+use "apic.vl"
+use "acpi.vl"
+use "../arch/x86_64/cpu.vl"
+use "../mm/vmm.vl"
+
+extern act ap_blob_start() -> void
+extern act ap_blob_end() -> void
+extern act ap_blob8k_start() -> void
+extern act ap_blob8k_end() -> void
+extern act ap_blob9k_start() -> void
+extern act ap_blob9k_end() -> void
+extern act ap_bloba_start() -> void
+extern act ap_bloba_end() -> void
+extern act ap_blobb_start() -> void
+extern act ap_blobb_end() -> void
+extern act ap_blobc_start() -> void
+extern act ap_blobc_end() -> void
+extern act ap_blobd_start() -> void
+extern act ap_blobd_end() -> void
+extern act ap_stacks_base() -> u64
+extern act ap_online_flags_base() -> u64
+extern act tss1_base() -> u64
+
+mut g_smp_sink: u64 = 0 as u64
+
+data SmpIdtr #packed {
+    limit: u16
+    base: u64
+}
+
+act smp_boot_delay(n: u64) -> void {
+    mut i: u64 = 0 as u64
+    mut sink: u64 = 0 as u64
+    loop i < n {
+        sink = volatile_read(@g_smp_sink)
+        i += 1
+    }
+    loop sink == (0 as u64) and i < (0 as u64) {
+    }
+}
+
+act smp_boot_icr_to(dest_id: u32, lo: u32) -> void {
+    volatile_write(0xFEE00310 as @u32, dest_id << (24 as u32))
+    volatile_write(0xFEE00300 as @u32, lo)
+}
+
+act smp_boot_blob_range(k: u64) -> u64 {
+    if k == (0 as u64) {
+        let s: act() -> void = ap_blob_start
+        return s as u64
+    } else if k == (1 as u64) {
+        let s: act() -> void = ap_blob8k_start
+        return s as u64
+    } else if k == (2 as u64) {
+        let s: act() -> void = ap_blob9k_start
+        return s as u64
+    } else if k == (3 as u64) {
+        let s: act() -> void = ap_bloba_start
+        return s as u64
+    } else if k == (4 as u64) {
+        let s: act() -> void = ap_blobb_start
+        return s as u64
+    } else if k == (5 as u64) {
+        let s: act() -> void = ap_blobc_start
+        return s as u64
+    }
+    let s: act() -> void = ap_blobd_start
+    return s as u64
+}
+
+act smp_boot_blob_end(k: u64) -> u64 {
+    if k == (0 as u64) {
+        let e: act() -> void = ap_blob_end
+        return e as u64
+    } else if k == (1 as u64) {
+        let e: act() -> void = ap_blob8k_end
+        return e as u64
+    } else if k == (2 as u64) {
+        let e: act() -> void = ap_blob9k_end
+        return e as u64
+    } else if k == (3 as u64) {
+        let e: act() -> void = ap_bloba_end
+        return e as u64
+    } else if k == (4 as u64) {
+        let e: act() -> void = ap_blobb_end
+        return e as u64
+    } else if k == (5 as u64) {
+        let e: act() -> void = ap_blobc_end
+        return e as u64
+    }
+    let e: act() -> void = ap_blobd_end
+    return e as u64
+}
+
+// AP entry point (patched into blob slot +0x1F8 by the BSP).
+// Runs on the AP's own stack with GDT/IDT/GS already adopted by
+// the blob trampoline. Brings up the local LAPIC timer at the
+// BSP-calibrated rate, then idles into the scheduler.
+view act smp_ap_entry() -> void {
+    let id: u64 = lapic_id()
+    serial_write("[smp] AP online lapic_id=")
+    klog_dec("", id)
+    volatile_write((ap_online_flags_base() + id * (8 as u64)) as @u64, 1 as u64)
+    g_smp_sink = id
+    lapic_write(0xF0 as u64, 0x1FF as u32)
+    lapic_eoi()
+    let tps: u64 = lapic_ticks_per_second()
+    mut init_count: u64 = 400000 as u64
+    if tps > (0 as u64) {
+        init_count = tps / (100 as u64)
+        if init_count < (1000 as u64) {
+            init_count = 1000 as u64
+        }
+    }
+    lapic_write(0x3E0 as u64, 3 as u32)
+    lapic_write(0x320 as u64, (32 as u32) | (131072 as u32))
+    lapic_write(0x380 as u64, init_count as u32)
+    asm("sti" ::: "memory")
+    sched_idle_loop()
+}
+
+// Copy blob `slot` to its trampoline page, patch slots, and
+// deliver targeted INIT/SIPI to `target_id`. Serialized by the
+// caller (online flag polled before the next AP starts).
+act smp_boot_one(slot: u64, page: u64, target_id: u32) -> bool {
+    let src: u64 = smp_boot_blob_range(slot)
+    let len: u64 = smp_boot_blob_end(slot) - src
+    mut i: u64 = 0 as u64
+    loop i < len {
+        let byte: u8 = volatile_read((src + i) as @u8)
+        volatile_write((page + i) as @u8, byte)
+        i += 1
+    }
+    let am: act() -> void = smp_ap_entry
+    volatile_write((page + (0x1F8 as u64)) as @u64, am as u64)
+    volatile_write((page + (0x200 as u64)) as @u64, vmm_current_cr3())
+    let stack_top: u64 = ap_stacks_base() + (slot + (1 as u64)) * (16384 as u64)
+    volatile_write((page + (0x208 as u64)) as @u64, stack_top)
+    mut idtr: SmpIdtr = SmpIdtr{ limit: 0 as u16, base: 0 as u64 }
+    asm("sidt (%0)" : : "r"(@idtr) : "memory")
+    volatile_write((page + (0x210 as u64)) as @u64, idt_copy_base(target_id as u64))
+    volatile_write((page + (0x218 as u64)) as @u64, idtr.limit as u64)
+    volatile_write((page + (0x220 as u64)) as @u64, tss1_base())
+    sched_ap_gdt_slot(page, target_id as u64)
+    asm("" ::: "memory")
+    smp_boot_icr_to(target_id, 0xC500 as u32)
+    smp_boot_delay(2000000 as u64)
+    let vector: u32 = (page >> (12 as u64)) as u32
+    smp_boot_icr_to(target_id, (0x600 as u32) | vector)
+    smp_boot_delay(2000000 as u64)
+    smp_boot_icr_to(target_id, (0x600 as u32) | vector)
+    mut polls: u64 = 0 as u64
+    loop polls < (2000 as u64) and volatile_read((ap_online_flags_base() + (target_id as u64) * (8 as u64)) as @u64) == (0 as u64) {
+        smp_boot_delay(200000 as u64)
+        polls += 1
+    }
+    return volatile_read((ap_online_flags_base() + (target_id as u64) * (8 as u64)) as @u64) != (0 as u64)
+}
+
+// Start all MADT-discovered APs (excluding the BSP, ids < 8,
+// at most 7). Returns the number successfully started.
+view act smp_start_aps() -> u64 {
+    if apic_active() == false {
+        return 0 as u64
+    }
+    let count: u64 = acpi_cpu_count()
+    if count < (2 as u64) {
+        return 0 as u64
+    }
+    let bsp_id: u64 = lapic_id()
+    mut started: u64 = 0 as u64
+    mut slot: u64 = 0 as u64
+    mut i: u64 = 0 as u64
+    loop i < count and started < (7 as u64) {
+        let target: u64 = acpi_lapic_id(i)
+        if target != bsp_id and target < (8 as u64) {
+            let page: u64 = (0x7000 as u64) + slot * (4096 as u64)
+            let ok1: bool = smp_boot_one(slot, page, target as u32)
+            if ok1 {
+                started += 1 as u64
+            } else {
+                serial_write("[smp] AP start timed out\r\n")
+            }
+            slot += 1 as u64
+        }
+        i += 1
+    }
+    klog_dec("[smp] APs started=", started)
+    return started
+}

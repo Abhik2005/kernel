@@ -972,6 +972,17 @@ evidence line, and strike the gap(s) in `gaps.md`.
   bootstrap Gen1->Gen3 SHA-256 MATCH at pinned b839983, kernel
   build with x86_64-linux-gnu-gcc, kernel_disk+baremetal pass;
   Windows build unaffected.
+- [x] **T90. Stock-kernel AP bring-up** ✅ 2026-12-17
+  New drivers/smp.vl: kmain now starts MADT-discovered APs after
+  sched_init (targeted INIT/SIPI per AP from its own trampoline
+  page/stack, slots patched as in smp8_test). AP entry flags
+  online, starts its LAPIC timer at the BSP-calibrated rate,
+  stis into sched_idle_loop; per-CPU scheduler machinery (T88
+  arrays) takes over from the first tick. Kernel links
+  ap_trampoline.o. New `smpboot` case (-smp 4 stock boot:
+  AP1..3 online, shell launches on BSP); -smp 8 stock boot
+  verified manually (7 APs, ticks from all CPUs). Added to CI
+  smoke subset. Suite 88/88.
 
 ---
 

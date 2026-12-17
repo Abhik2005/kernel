@@ -24,6 +24,7 @@ use "drivers/fb.vl"
 use "drivers/ata.vl"
 use "mm/vfs.vl"
 use "arch/x86_64/syscall.vl"
+use "drivers/smp.vl"
 
 extern act syscall_entry() -> void
 extern act syscall_setup(entry: u64) -> void
@@ -123,6 +124,14 @@ act kmain(mb_info: u64) -> void {
     sched_init(2 as u64)
     let se: act() -> void = syscall_entry
     syscall_setup(se as u64)
+    // Bring up MADT-discovered APs into their idle contexts
+    // (T90; no-ops on single-CPU/PIC boots). APs raise their own
+    // LAPIC timer ticks once online, so scheduler placement on
+    // their CPUs is live from here on.
+    let nstarted: u64 = smp_start_aps()
+    if nstarted > (0 as u64) {
+        klog_dec("[smp] online APs=", nstarted)
+    }
     asm("sti")
     serial_write("[cpu] interrupts on\r\n")
     // Init (T54-shell): launch the shell from the VFS disk if
