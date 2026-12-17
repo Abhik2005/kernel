@@ -14,6 +14,120 @@ mut g_bg1: u64 = 0 as u64
 mut g_bg2: u64 = 0 as u64
 mut g_bg3: u64 = 0 as u64
 
+// Current directory (T87): canonical literal path without leading
+// or trailing slash ("" = root), packed little-endian into three
+// u64 words (file-scope arrays are rejected by Velo). Forked
+// pipeline/bg children inherit the values via COW memory.
+mut g_cwd_len: u64 = 0 as u64
+mut g_cwd0: u64 = 0 as u64
+mut g_cwd1: u64 = 0 as u64
+mut g_cwd2: u64 = 0 as u64
+
+act cwd_byte(i: u64) -> u8 {
+    mut w: u64 = g_cwd0
+    if i >= (16 as u64) {
+        w = g_cwd2
+    } else if i >= (8 as u64) {
+        w = g_cwd1
+    }
+    return ((w >> ((i % (8 as u64)) * (8 as u64))) & (255 as u64)) as u8
+}
+
+act cwd_set_byte(i: u64, c: u8) -> void {
+    let sh: u64 = (i % (8 as u64)) * (8 as u64)
+    let mask: u64 = ~((255 as u64) << sh)
+    let bits: u64 = (c as u64) << sh
+    if i < (8 as u64) {
+        g_cwd0 = (g_cwd0 & mask) | bits
+    } else if i < (16 as u64) {
+        g_cwd1 = (g_cwd1 & mask) | bits
+    } else {
+        g_cwd2 = (g_cwd2 & mask) | bits
+    }
+}
+
+act cwd_clear() -> void {
+    g_cwd0 = 0 as u64
+    g_cwd1 = 0 as u64
+    g_cwd2 = 0 as u64
+    g_cwd_len = 0 as u64
+}
+
+act cwd_set_from(buf: @u8, len: u64) -> void {
+    cwd_clear()
+    mut i: u64 = 0 as u64
+    loop i < len {
+        cwd_set_byte(i, volatile_read((buf + i) as @u8))
+        i += 1
+    }
+    g_cwd_len = len
+}
+
+// Normalize src against cwd into dst: absolute src (leading '/')
+// starts from root, otherwise relative to cwd; "." and empty
+// components drop out, ".." pops one component. Returns the
+// length, or 24 when the result would exceed the 23-char VFS
+// name limit (dst is not overflowed in that case).
+act resolve_path(src: @u8, src_len: u64, dst: @u8) -> u64 {
+    mut out_len: u64 = 0 as u64
+    mut absolute: bool = false
+    if src_len > (0 as u64) and volatile_read(src as @u8) == (47 as u8) {
+        absolute = true
+    }
+    if absolute == false {
+        mut ci: u64 = 0 as u64
+        loop ci < g_cwd_len {
+            volatile_write((dst + ci) as @u8, cwd_byte(ci))
+            ci += 1
+        }
+        out_len = g_cwd_len
+    }
+    mut comp_start: u64 = 0 as u64
+    if absolute {
+        comp_start = 1 as u64
+    }
+    mut i: u64 = comp_start
+    loop i <= src_len {
+        if i == src_len or volatile_read((src + i) as @u8) == (47 as u8) {
+            let clen: u64 = i - comp_start
+            if clen == (1 as u64) and volatile_read((src + comp_start) as @u8) == (46 as u8) {
+                // "." drops out
+            } else if clen == (2 as u64) and volatile_read((src + comp_start) as @u8) == (46 as u8) and volatile_read((src + comp_start + (1 as u64)) as @u8) == (46 as u8) {
+                mut cut: u64 = out_len
+                loop cut > (0 as u64) and volatile_read((dst + cut - (1 as u64)) as @u8) != (47 as u8) {
+                    cut -= 1
+                }
+                if cut > (0 as u64) {
+                    out_len = cut - (1 as u64)
+                } else {
+                    out_len = 0 as u64
+                }
+            } else if clen > (0 as u64) {
+                mut need: u64 = clen
+                if out_len > (0 as u64) {
+                    need += 1 as u64
+                }
+                if out_len + need > (23 as u64) {
+                    return (24 as u64)
+                }
+                if out_len > (0 as u64) {
+                    volatile_write((dst + out_len) as @u8, 47 as u8)
+                    out_len += 1 as u64
+                }
+                mut j: u64 = 0 as u64
+                loop j < clen {
+                    volatile_write((dst + out_len + j) as @u8, volatile_read((src + comp_start + j) as @u8))
+                    j += 1
+                }
+                out_len += clen
+            }
+            comp_start = i + (1 as u64)
+        }
+        i += 1
+    }
+    return out_len
+}
+
 act put_u64(v: u64) -> void {
     mut buf: [20]u8
     mut n: i32 = 0
@@ -71,10 +185,12 @@ act name_len_at(line: @u8, at: u64) -> u64 {
 
 act cmd_cat(name_at: u64) -> void {
     mut nl: u64 = 0 as u64
-    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and nl < (23 as u64) {
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and nl < (64 as u64) {
         nl += 1
     }
-    let fd: i64 = sys_open(name_at as @u8 as string, nl)
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(name_at as @u8, nl, @abuf[0])
+    let fd: i64 = sys_open((@abuf[0]) as string, alen)
     if fd < (0 as i64) {
         user_puts("cat: no such file\n")
         return
@@ -94,10 +210,15 @@ act cmd_cat(name_at: u64) -> void {
 
 act spawn_wait(name_at: u64) -> u64 {
     mut nl: u64 = 0 as u64
-    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (23 as u64) {
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (64 as u64) {
         nl += 1
     }
-    let pid: u64 = sys_spawn(name_at as @u8 as string, nl)
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(name_at as @u8, nl, @abuf[0])
+    if alen > (23 as u64) {
+        return 127 as u64
+    }
+    let pid: u64 = sys_spawn((@abuf[0]) as string, alen)
     if pid == ((0 as u64) - (1 as u64)) {
         return 127 as u64
     }
@@ -114,10 +235,16 @@ act spawn_wait(name_at: u64) -> u64 {
 
 act cmd_run(name_at: u64) -> u64 {
     mut nl: u64 = 0 as u64
-    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (23 as u64) {
+    loop volatile_read((name_at + nl) as @u8) != (0 as u8) and volatile_read((name_at + nl) as @u8) != (10 as u8) and volatile_read((name_at + nl) as @u8) != (32 as u8) and nl < (64 as u64) {
         nl += 1
     }
-    let pid: u64 = sys_spawn(name_at as @u8 as string, nl)
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(name_at as @u8, nl, @abuf[0])
+    if alen > (23 as u64) {
+        user_puts("run: cannot spawn\n")
+        return 127 as u64
+    }
+    let pid: u64 = sys_spawn((@abuf[0]) as string, alen)
     if pid == ((0 as u64) - (1 as u64)) {
         user_puts("run: cannot spawn\n")
         return 127 as u64
@@ -140,13 +267,89 @@ act cmd_run(name_at: u64) -> u64 {
     return (stbuf[0] >> (8 as u64)) & (255 as u64)
 }
 
-act cmd_ls() -> void {
+// Skip spaces from pos; returns first non-space offset (< end).
+act skip_spaces(line: @u8, pos: u64, end: u64) -> u64 {
+    mut s: u64 = pos
+    loop s < end and volatile_read((line + s) as @u8) == (32 as u8) {
+        s += 1
+    }
+    return s
+}
+
+// End of the token starting at s (space/newline/NUL/end).
+act token_end(line: @u8, s: u64, end: u64) -> u64 {
+    mut e: u64 = s
+    loop e < end and volatile_read((line + e) as @u8) != (32 as u8) and volatile_read((line + e) as @u8) != (10 as u8) and volatile_read((line + e) as @u8) != (0 as u8) {
+        e += 1
+    }
+    return e
+}
+
+// ls [PATH]: direct children of PATH (default: cwd). Basenames
+// only; directories carry a trailing '/'.
+act cmd_ls_at(line: @u8, start: u64, len: u64) -> void {
+    let s: u64 = skip_spaces(line, start + (2 as u64), start + len)
+    let e: u64 = token_end(line, s, start + len)
+    mut abuf: [24]u8
+    mut alen: u64 = 0 as u64
+    if e > s {
+        alen = resolve_path(line + s, e - s, @abuf[0])
+    } else {
+        alen = resolve_path(line + s, 0 as u64, @abuf[0])
+    }
+    if alen > (23 as u64) {
+        user_puts("ls: path too long\n")
+        return
+    }
     mut dent: [512]u8
-    let dn: u64 = sys_getdents(@dent[0], 512 as u64)
-    if dn > (0 as u64) {
+    let dn: u64 = sys_getdents_dir(@dent[0], 512 as u64, @abuf[0], alen)
+    if dn == ((0 as u64) - (1 as u64)) {
+        user_puts("ls: no such directory\n")
+    } else if dn > (0 as u64) {
         sys_write_ptr(@dent[0], dn)
     } else {
         user_puts("(empty dir)\n")
+    }
+}
+
+act cmd_cd(line: @u8, n: u64) -> void {
+    let s: u64 = skip_spaces(line, 2 as u64, n)
+    let e: u64 = token_end(line, s, n)
+    if e <= s {
+        cwd_clear()
+        return
+    }
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(line + s, e - s, @abuf[0])
+    if alen > (23 as u64) {
+        user_puts("cd: path too long\n")
+        return
+    }
+    mut dent: [64]u8
+    let dn: u64 = sys_getdents_dir(@dent[0], 64 as u64, @abuf[0], alen)
+    if dn == ((0 as u64) - (1 as u64)) {
+        user_puts("cd: no such directory\n")
+        return
+    }
+    cwd_set_from(@abuf[0], alen)
+}
+
+act cmd_mkdir(line: @u8, n: u64) -> void {
+    let s: u64 = skip_spaces(line, 6 as u64, n)
+    let e: u64 = token_end(line, s, n)
+    if e <= s {
+        user_puts("mkdir: path required\n")
+        return
+    }
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(line + s, e - s, @abuf[0])
+    if alen > (23 as u64) {
+        user_puts("mkdir: path too long\n")
+        return
+    }
+    let r: u64 = sys_mkdir(@abuf[0], alen)
+    if r == ((0 as u64) - (1 as u64)) {
+        user_puts("mkdir: failed\n")
     }
 }
 
@@ -258,11 +461,11 @@ act run_stage(line: @u8, start: u64, len: u64) -> void {
         sys_exit(0 as u64)
     }
     if tok_eq(line, start, "ls") {
-        cmd_ls()
+        cmd_ls_at(line, start, len)
         sys_exit(0 as u64)
     }
     if tok_eq(line, start, "help") {
-        user_puts("commands: help ls cat NAME run NAME echo TEXT exit\n")
+        user_puts("commands: help ls cat NAME run NAME echo TEXT exit cd PATH mkdir PATH\n")
         sys_exit(0 as u64)
     }
     if tok_eq(line, start, "run") {
@@ -407,7 +610,9 @@ act redir_name(line: @u8, gt: u64, n: u64, out_at: @u64) -> u64 {
 act do_echo_redir(line: @u8, gt: u64, n: u64) -> void {
     mut at: [1]u64
     let nl: u64 = redir_name(line, gt, n, @at[0])
-    let fd: i64 = sys_creat(line + at[0], nl)
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(line + at[0], nl, @abuf[0])
+    let fd: i64 = sys_creat(@abuf[0], alen)
     if fd < (0 as i64) {
         user_puts("redirect: creat failed\n")
         return
@@ -438,7 +643,9 @@ act do_echo_redir(line: @u8, gt: u64, n: u64) -> void {
 act do_cat_redir(line: @u8, gt: u64, n: u64) -> void {
     mut at: [1]u64
     let nl: u64 = redir_name(line, gt, n, @at[0])
-    let fd: i64 = sys_creat(line + at[0], nl)
+    mut abuf: [24]u8
+    let alen: u64 = resolve_path(line + at[0], nl, @abuf[0])
+    let fd: i64 = sys_creat(@abuf[0], alen)
     if fd < (0 as i64) {
         user_puts("redirect: creat failed\n")
         return
@@ -466,9 +673,13 @@ act exec_simple(line: @u8, n: u64) -> u64 {
         user_puts("bye\n")
         sys_exit(0 as u64)
     } else if tok_eq(line, 0 as u64, "help") {
-        user_puts("commands: help ls cat NAME run NAME echo TEXT exit | jobs wait\n")
+        user_puts("commands: help ls cat NAME run NAME echo TEXT exit cd PATH mkdir PATH | jobs wait\n")
     } else if tok_eq(line, 0 as u64, "ls") {
-        cmd_ls()
+        cmd_ls_at(line, 0 as u64, n)
+    } else if tok_eq(line, 0 as u64, "cd") {
+        cmd_cd(line, n)
+    } else if tok_eq(line, 0 as u64, "mkdir") {
+        cmd_mkdir(line, n)
     } else if tok_eq(line, 0 as u64, "cat") {
         let lp0: @u8 = line
         cmd_cat((lp0 as u64) + (4 as u64))

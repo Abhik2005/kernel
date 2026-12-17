@@ -355,6 +355,11 @@ risk present today, **P1** = required for maturity, **P2** = robustness/polish.
   default 0o666), and RTC mtimes (full date computation in
   vfs_now). Remaining: nested directories, ownership, links,
   xattrs.*
+  *Update (T87, 2026-12-17): nested directories landed — literal
+  full-path names with every-ancestor validation, direct-children
+  listings (vfs_getdents_dir, syscall 32 dir form), syscall 38
+  mkdir, shell cwd/cd/ls [PATH]. Remaining: ownership, links,
+  xattrs; depth bounded by the 23-char full-path name limit.*
 - ~~**6.3 [P1] No crash consistency.** `vfs_sync` writes dirty sectors, then
   superblock, then directory — power loss mid-sync can corrupt directory/
   allocation state; no journal, no checksums on metadata or file data.~~

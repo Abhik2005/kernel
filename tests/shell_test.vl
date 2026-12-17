@@ -63,6 +63,25 @@ act kmain(mb_info: u64) -> void {
     sched_sleep(300 as u64)
     inject_str("cat OUT.TXT\n")
     sched_sleep(300 as u64)
+    // Nested directories (T87): mkdir + cd + relative create/cat/ls.
+    inject_str("mkdir NA\n")
+    sched_sleep(200 as u64)
+    inject_str("mkdir NA/NB\n")
+    sched_sleep(200 as u64)
+    inject_str("cd NA/NB\n")
+    sched_sleep(200 as u64)
+    inject_str("echo deep-data > DEEP.TXT\n")
+    sched_sleep(200 as u64)
+    inject_str("cat DEEP.TXT\n")
+    sched_sleep(200 as u64)
+    inject_str("ls\n")
+    sched_sleep(200 as u64)
+    inject_str("cd ..\n")
+    sched_sleep(200 as u64)
+    inject_str("ls\n")
+    sched_sleep(200 as u64)
+    inject_str("cd /\n")
+    sched_sleep(200 as u64)
     inject_str("run USER_B.ELF\n")
     sched_sleep(800 as u64)
     inject_str("run USER_B.ELF | cat\n")
@@ -104,6 +123,25 @@ act kmain(mb_info: u64) -> void {
     }
     klog_dec("[shell] outfile ok=", bool2u64(out_ok))
     if out_ok == false {
+        ok = false
+    }
+    // Kernel-side: the nested relative create landed at NA/NB/DEEP.TXT.
+    let fdn: i64 = vfs_open("NA/NB/DEEP.TXT")
+    mut nest_ok: bool = fdn >= (0 as i64)
+    if fdn >= (0 as i64) {
+        if vfs_entry_size("NA/NB/DEEP.TXT") != (10 as i64) {
+            nest_ok = false
+        }
+        let rbuf2: u64 = heap_alloc(64 as u64)
+        let got2: u32 = vfs_read(fdn, rbuf2, 64 as u32)
+        if got2 != (10 as u32) or volatile_read(rbuf2 as @u8) != (100 as u8) {
+            nest_ok = false
+        }
+        heap_free(rbuf2)
+        vfs_close(fdn)
+    }
+    klog_dec("[shell] nested ok=", bool2u64(nest_ok))
+    if nest_ok == false {
         ok = false
     }
     klog_dec("[shell] test ok=", bool2u64(ok))

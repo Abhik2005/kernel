@@ -183,7 +183,21 @@ view act sys_ftruncate(fd: i64, len: u64) -> u64 {
 
 view act sys_getdents(buf: @u8, len: u64) -> u64 {
     mut rax: u64 = 32 as u64
-    asm("syscall" : "=a"(rax) : "a"(rax), "S"(buf), "d"(len) : "rcx", "r11", "memory")
+    asm("mov $0, %%r8\n\tmov $0, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "S"(buf), "d"(len) : "rcx", "r11", "r8", "r9", "memory")
+    return rax
+}
+
+// Direct-children listing (T87): dir/dirlen select the directory
+// (dirlen 0 with a valid dir pointer = root). Missing dir -> -1.
+view act sys_getdents_dir(buf: @u8, len: u64, dir: @u8, dirlen: u64) -> u64 {
+    mut rax: u64 = 32 as u64
+    asm("mov %4, %%r8\n\tmov %5, %%r9\n\tsyscall" : "=a"(rax) : "a"(rax), "S"(buf), "d"(len), "r"(dir), "r"(dirlen) : "rcx", "r11", "r8", "r9", "memory")
+    return rax
+}
+
+view act sys_mkdir(name: @u8, len: u64) -> u64 {
+    mut rax: u64 = 38 as u64
+    asm("syscall" : "=a"(rax) : "a"(rax), "S"(name), "d"(len) : "rcx", "r11", "memory")
     return rax
 }
 

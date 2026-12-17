@@ -186,6 +186,84 @@ act kmain(mb_info: u64) -> void {
     if vfs_entry_mode("D2") != (-1 as i64) {
         ok = false
     }
+    // Nested directories (T87): NA/NB/F.TXT - ancestor enforcement,
+    // subtree rename, nested non-empty delete refusal.
+    mut nest_ok: bool = true
+    if vfs_mkdir("NA") == false {
+        nest_ok = false
+    }
+    if vfs_mkdir("NA/NB") == false {
+        nest_ok = false
+    }
+    if vfs_mkdir("NA/NB") {
+        nest_ok = false
+    }
+    if vfs_mkdir("NX/NY") {
+        nest_ok = false
+    }
+    if vfs_create("NA/NX/F.TXT", 512 as u32) != (-1 as i64) {
+        nest_ok = false
+    }
+    let fdn: i64 = vfs_create("NA/NB/F.TXT", 512 as u32)
+    if fdn < (0 as i64) {
+        nest_ok = false
+    }
+    fill_pat(bp, 512 as u64, 77 as u64)
+    if fdn >= (0 as i64) and vfs_write(fdn, bp, 512 as u32) != (512 as u32) {
+        nest_ok = false
+    }
+    if fdn >= (0 as i64) {
+        vfs_close(fdn)
+    }
+    if vfs_open("NB/F.TXT") != (-1 as i64) {
+        nest_ok = false
+    }
+    if vfs_open("NA/F.TXT") != (-1 as i64) {
+        nest_ok = false
+    }
+    let fdn2: i64 = vfs_open("NA/NB/F.TXT")
+    if fdn2 < (0 as i64) {
+        nest_ok = false
+    }
+    if fdn2 >= (0 as i64) {
+        let gotn: u32 = vfs_read(fdn2, bp, 512 as u32)
+        if gotn != (512 as u32) or check_pat(bp, 512 as u64, 77 as u64) == false {
+            nest_ok = false
+        }
+        vfs_close(fdn2)
+    }
+    if vfs_delete("NA") {
+        nest_ok = false
+    }
+    if vfs_rename("NA", "NZ") == false {
+        nest_ok = false
+    }
+    if vfs_open("NA/NB/F.TXT") != (-1 as i64) {
+        nest_ok = false
+    }
+    let fdn3: i64 = vfs_open("NZ/NB/F.TXT")
+    if fdn3 < (0 as i64) {
+        nest_ok = false
+    }
+    if fdn3 >= (0 as i64) {
+        vfs_close(fdn3)
+    }
+    if vfs_delete("NZ/NB") {
+        nest_ok = false
+    }
+    if vfs_delete("NZ/NB/F.TXT") == false {
+        nest_ok = false
+    }
+    if vfs_delete("NZ/NB") == false {
+        nest_ok = false
+    }
+    if vfs_delete("NZ") == false {
+        nest_ok = false
+    }
+    klog_dec("[vfsdir] nested ok=", bool2u64(nest_ok))
+    if nest_ok == false {
+        ok = false
+    }
     klog_dec("[vfsdir] test ok=", bool2u64(ok))
     serial_write("[vfsdir] test halted\r\n")
     asm("cli")

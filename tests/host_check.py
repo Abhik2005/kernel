@@ -129,9 +129,29 @@ def main():
         check(entry_in_load(e), f"{p.name} entry in a PT_LOAD")
 
     # --- disk.img VFS structures ---
+    # Validate a freshly generated image, not build/disk.img: suite
+    # runs mutate that file in place (shell creat, vfsdir mkdir...)
+    # and may leave it with unsynced entries whose checksums no
+    # longer match, which made `make check` order-dependent.
     disk = BUILD / "disk.img"
-    if disk.exists():
-        d = disk.read_bytes()
+    check_disk = disk
+    elf_names = ("user_velo.elf", "user_b.elf", "user_c.elf", "user_vfs.elf",
+                 "user_argv.elf", "user_fault.elf", "user_sys.elf", "user_env.elf",
+                 "user_heap.elf", "user_sig.elf", "user_pie.elf", "user_line.elf",
+                 "user_net.elf", "user_spawn.elf", "user_fuzz.elf", "user_exc.elf",
+                 "user_shell.elf", "user_fork.elf", "user_filemap.elf")
+    elves = [BUILD / n for n in elf_names]
+    if all(e.exists() for e in elves):
+        import subprocess as _sp
+        fresh = BUILD / "host_check_disk.img"
+        _sp.run([sys.executable, str(ROOT / "tests" / "make_disk.py"), str(fresh),
+                 *[str(e) for e in elves]], capture_output=True)
+        if fresh.exists():
+            check_disk = fresh
+    elif disk.exists():
+        warns.append("disk.img checks on existing image (incomplete ELF set to regenerate)")
+    if check_disk.exists():
+        d = check_disk.read_bytes()
         sb = d[20 * 512:21 * 512]
         check(sb[:6] == b"VELFS1", "disk superblock magic VELFS1")
         check(struct.unpack_from("<I", sb, 504)[0] == fnv1a(sb[:504]),

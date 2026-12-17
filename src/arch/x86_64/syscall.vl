@@ -30,7 +30,10 @@
 //  MSG_DONTWAIT=0x40 in flags (r10) for recv/send.
 //  31  spawn(path=rsi, len=rdx) -> child slot (T54; child argv
 //      empty, collect via waitpid 19)
-//  32  getdents(buf=rsi, len=rdx) -> bytes (T54-shell)
+//  32  getdents(buf=rsi, len=rdx, dir=r8, dirlen=r9) -> bytes
+//      (T54-shell; T87: dir!=0 lists direct children of dir,
+//      dirlen==0 = root, missing dir -> ENOENT)
+//  38  mkdir(name=rsi, len=rdx) -> 0 (T87)
 //  33  creat(name=rsi, len=rdx) -> fd+3 (T54-plan P4; 64 KiB reserve)
 //  34  ftruncate(fd=rdi, len=rsi) -> 0 (T54-plan P4)
 //  35  fork() -> child slot / 0 in child (T54; COW clone)
@@ -1151,15 +1154,61 @@ act sys_dispatch_inner(regs: @SysRegs) -> void {
         return
     }
     if num == (32 as u64) {
-        // getdents(buf=rsi, len=rdx) -> bytes (T54-shell)
+        // getdents(buf=rsi, len=rdx, dir=r8, dirlen=r9) -> bytes.
+        // dir==0: legacy all-entries listing (T54-shell). Otherwise
+        // direct children of dir (dirlen==0 = root, T87); missing
+        // or non-directory dir -> ENOENT.
+        if user_range_ok(regs.rsi, regs.rdx) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        if regs.r8 == (0 as u64) {
+            smap_on()
+            let gn0: u64 = vfs_getdents(regs.rsi, regs.rdx)
+            smap_off()
+            regs.rax = gn0
+            return
+        }
+        if regs.r9 > (23 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        mut dlen_chk: u64 = regs.r9
+        if dlen_chk == (0 as u64) {
+            dlen_chk = 1 as u64
+        }
+        if user_range_ok(regs.r8, dlen_chk) == false {
+            regs.rax = sys_fail(14 as u64)
+            return
+        }
+        smap_on()
+        let gn: u64 = vfs_getdents_dir(regs.rsi, regs.rdx, regs.r8 as @u8, regs.r9)
+        smap_off()
+        if gn == ((0 as u64) - (1 as u64)) {
+            regs.rax = sys_fail(2 as u64)
+            return
+        }
+        regs.rax = gn
+        return
+    }
+    if num == (38 as u64) {
+        // mkdir(name=rsi, len=rdx) -> 0 (T87 nested dirs).
+        if regs.rdx == (0 as u64) or regs.rdx > (23 as u64) {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
         if user_range_ok(regs.rsi, regs.rdx) == false {
             regs.rax = sys_fail(14 as u64)
             return
         }
         smap_on()
-        let gn: u64 = vfs_getdents(regs.rsi, regs.rdx)
+        let mok: bool = vfs_mkdir_buf(regs.rsi as @u8, regs.rdx)
         smap_off()
-        regs.rax = gn
+        if mok == false {
+            regs.rax = sys_fail(22 as u64)
+            return
+        }
+        regs.rax = 0 as u64
         return
     }
     if num == (33 as u64) {

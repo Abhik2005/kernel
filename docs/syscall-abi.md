@@ -53,7 +53,8 @@ NUL-termination-dependent, capped at 23 bytes for VFS names.
 | 29 | send | fd, buf, len, flags=r10 | n | connected sockets |
 | 30 | recv | fd, buf, len, flags=r10 | n | connected sockets |
 | 31 | spawn | path=rsi, len=rdx | child pid | exec-by-name; empty child argv |
-| 32 | getdents | buf=rsi, len=rdx | bytes | "NAME SIZE\n" lines |
+| 32 | getdents | buf=rsi, len=rdx, dir=r8, dirlen=r9 | bytes | dir=0: legacy all entries; else direct children of dir (dirlen 0 = root), "BASE[/] SIZE\n" lines; missing dir = ENOENT |
+| 38 | mkdir | name=rsi, len=rdx | 0 | T87 nested dirs; canonical literal paths, ancestors must exist |
 | 33 | creat | name=rsi, len=rdx | fd+3 | reserves 64 KiB; pair with ftruncate |
 | 34 | ftruncate | fd=rdi, len=rsi | 0 | |
 | 35 | fork | — | child pid / 0 in child | COW clone of calling thread |

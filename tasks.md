@@ -927,6 +927,21 @@ evidence line, and strike the gap(s) in `gaps.md`.
   EINVAL. New `filemap` case (USER_S.ELF: RO content, private
   write isolation vs read(), offset mapping vs streamed read,
   past-EOF zeros, refusals; PMM baseline restored). Suite 86/86.
+- [x] **T87. Nested VFS directories** (gaps 6.2 residual) ✅ 2026-12-17
+  Literal full-path names ("A/B/FILE" in the existing 24-byte
+  field, no format change): vfs_parent_missing now validates
+  every ancestor prefix and rejects empty/"."/".." components;
+  dir delete/rename prefix logic already generalized. New
+  vfs_getdents_dir (direct children, basename + '/' for dirs)
+  behind extended syscall 32 (dir=r8, dirlen=r9; dir==0 keeps
+  legacy all-entries) and new syscall 38 mkdir. Shell: cwd in
+  packed globals, path normalization (absolute/relative/./..),
+  cd/mkdir commands, ls [PATH], relative resolution for
+  cat/run/redirects. Tests: vfsdir nested section (ancestors,
+  subtree rename, nested delete refusal) + shell nested
+  sequence verified kernel-side at NA/NB/DEEP.TXT. Also fixed
+  host_check order dependence (validates a freshly generated
+  image, not the suite-mutated build/disk.img).
 
 ---
 

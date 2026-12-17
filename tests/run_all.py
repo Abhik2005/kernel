@@ -849,6 +849,7 @@ def case_vfsdir():
             ("[vfsdir] dirs ok=1" in t, "mkdir + slashed create/open, parent required"),
             ("[vfsdir] perms ok=1" in t, "chmod gates open(read) and write"),
             ("[vfsdir] mtime ok=1" in t, "mtime bumps on write (RTC seconds)"),
+            ("[vfsdir] nested ok=1" in t, "nested NA/NB paths, ancestor enforcement, subtree rename"),
             ("[vfsdir] test ok=1" in t, "dir rename rewrites children, empty-only delete"),
         ])
 
@@ -1408,6 +1409,7 @@ def case_shell():
             ("exit 21" in t, "run USER_B.ELF status printed"),
             ("bye" in t, "exit command bids farewell"),
             ("[shell] status ok=1" in t, "shell exit status 0 via waitpid"),
+            ("[shell] nested ok=1" in t, "nested mkdir/cd/relative create via shell"),
             ("[shell] test ok=1" in t, "shell verified"),
         ])
 
