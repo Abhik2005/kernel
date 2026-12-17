@@ -18,6 +18,10 @@ export VELO_CFLAGS
 VELO_LDFLAGS += -no-pie -Wl,-z,noexecstack
 export VELO_LDFLAGS
 
+# build/ is gitignored, so fresh checkouts (and `make clean` trees)
+# have no output directory; assembler rules write build/*.o first.
+$(shell mkdir -p build)
+
 KERNEL_VL := src/kmain.vl
 ASM_OBJS  := build/boot.o build/isr.o build/cpu_data.o build/panic.o build/sched.o
 VEL_SRCS  := $(wildcard src/*.vl src/drivers/*.vl src/arch/x86_64/*.vl src/mm/*.vl src/net/*.vl)
@@ -325,6 +329,7 @@ run-vfs-write-test: build/vfs_write_test.elf build/disk.img
 	    -serial stdio -display none -no-reboot -m 128
 
 build/kernel_grub.iso: build/kernel.elf build/disk.img build/user_shell.elf tools/grub.cfg
+	mkdir -p build/iso/boot/grub
 	cp build/kernel.elf build/iso/boot/kernel.elf
 	cp build/initrd.bin build/iso/boot/initrd.bin
 	cp build/user_shell.elf build/iso/boot/shell.elf
