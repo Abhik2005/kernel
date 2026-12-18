@@ -338,15 +338,23 @@ build/kernel_grub.iso: build/kernel.elf build/disk.img build/user_shell.elf tool
 	cp build/initrd.bin build/iso/boot/initrd.bin
 	cp build/user_shell.elf build/iso/boot/shell.elf
 	cp tools/grub.cfg build/iso/boot/grub/grub.cfg
-	wsl.exe -d Ubuntu -- bash -lc "cd /mnt/c/projects/kernel && grub-mkrescue -o build/kernel_grub.iso build/iso"
+	if command -v grub-mkrescue >/dev/null 2>&1; then grub-mkrescue -o $@ build/iso; else wsl.exe -d Ubuntu -- bash -lc "cd /mnt/c/projects/kernel && grub-mkrescue -o build/kernel_grub.iso build/iso"; fi
 
 build/limine.tar.gz:
-	python tools/fetch_limine.py
+	$(PYTHON) tools/fetch_limine.py
 
 build/limine_mbr.img: build/kernel.elf tools/limine.cfg tools/make_limine_mbr.sh build/limine.tar.gz
+ifeq ($(OS),Windows_NT)
 	wsl.exe -d Ubuntu -- bash /mnt/c/projects/kernel/tools/make_limine_mbr.sh
 	tar.exe -xzf build/limine.tar.gz -C build/limine_pkg limine-binary/limine-tool-windows-x86/limine.exe
 	build/limine_pkg/limine-binary/limine-tool-windows-x86/limine.exe bios-install build/limine_mbr.img
+else
+	bash tools/make_limine_mbr.sh
+	mkdir -p build/limine_pkg
+	tar -xzf build/limine.tar.gz -C build/limine_pkg limine-binary/limine.c limine-binary/limine-bios-hdd.h
+	gcc -O2 -o build/limine_pkg/limine build/limine_pkg/limine-binary/limine.c
+	build/limine_pkg/limine bios-install build/limine_mbr.img
+endif
 
 build/bootinfo_test.elf: tests/bootinfo_test.vl $(VEL_SRCS) $(ASM_OBJS) linker.ld
 	$(VELO) build tests/bootinfo_test.vl $(ASM_OBJS) --freestanding \
@@ -563,7 +571,7 @@ build/kernel_bootinfo.iso: build/bootinfo_test.elf build/disk.img tools/grub.cfg
 	cp build/bootinfo_test.elf build/iso_bootinfo/boot/kernel.elf
 	cp tools/grub.cfg build/iso_bootinfo/boot/grub/grub.cfg
 	cp build/initrd.bin build/iso_bootinfo/boot/initrd.bin
-	wsl.exe -d Ubuntu -- bash -lc "cd /mnt/c/projects/kernel && grub-mkrescue -o build/kernel_bootinfo.iso build/iso_bootinfo"
+	if command -v grub-mkrescue >/dev/null 2>&1; then grub-mkrescue -o $@ build/iso_bootinfo; else wsl.exe -d Ubuntu -- bash -lc "cd /mnt/c/projects/kernel && grub-mkrescue -o build/kernel_bootinfo.iso build/iso_bootinfo"; fi
 
 run-grub-test: build/kernel_grub.iso build/disk.img
 	qemu-system-x86_64 -cpu max -cdrom build/kernel_grub.iso -boot order=d \
@@ -575,7 +583,11 @@ run-limine-test: build/limine_mbr.img
 	    -boot order=c -serial stdio -display none -no-reboot -m 128
 
 build/limine_uefi.img: build/kernel.elf tools/limine.cfg tools/make_limine_uefi.sh build/limine.tar.gz
+ifeq ($(OS),Windows_NT)
 	wsl.exe -d Ubuntu -- bash /mnt/c/projects/kernel/tools/make_limine_uefi.sh
+else
+	bash tools/make_limine_uefi.sh
+endif
 
 run-uefi-test: build/limine_uefi.img build/disk.img
 	cp build/OVMF_VARS_4M.fd build/OVMF_VARS_RUN.fd

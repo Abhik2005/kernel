@@ -1,7 +1,7 @@
 #!/bin/bash
 set -ex
 export MTOOLS_SKIP_CHECK=1
-cd /mnt/c/projects/kernel
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p /tmp/limine && tar -xzf build/limine.tar.gz -C /tmp/limine
 IMG=build/limine_mbr.img
 rm -f "$IMG"

@@ -1,10 +1,12 @@
 #!/bin/bash
 # Build the Limine UEFI boot image (GPT ESP with BOOTX64.EFI) and
-# copy OVMF firmware into build/ for QEMU pflash use. Run from WSL:
-#   wsl.exe -d Ubuntu -- bash /mnt/c/projects/kernel/tools/make_limine_uefi.sh
+# copy OVMF firmware into build/ for QEMU pflash use. Runs on
+# Linux/WSL (needs mtools, sgdisk, /usr/share/OVMF from the
+# ovmf apt package); the Makefile invokes it via wsl.exe on
+# Windows and directly elsewhere.
 set -ex
 export MTOOLS_SKIP_CHECK=1
-cd /mnt/c/projects/kernel
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p /tmp/limine && tar -xzf build/limine.tar.gz -C /tmp/limine
 IMG=build/limine_uefi.img
 rm -f "$IMG"
