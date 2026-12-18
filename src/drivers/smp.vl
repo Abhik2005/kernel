@@ -118,6 +118,12 @@ view act smp_ap_entry() -> void {
     klog_dec("", id)
     volatile_write((ap_online_flags_base() + id * (8 as u64)) as @u64, 1 as u64)
     g_smp_sink = id
+    // Enable this CPU's LAPIC in IA32_APIC_BASE (bit 11) before any
+    // MMIO register access: TCG tolerates timer writes with the
+    // APIC disabled, but KVM drops them (no ticks, no steal).
+    // apic_enable() does the same on the BSP (apic.vl).
+    let base_msr: u64 = rdmsr(0x1B as u32)
+    wrmsr(0x1B as u32, base_msr | (2048 as u64))
     lapic_write(0xF0 as u64, 0x1FF as u32)
     lapic_eoi()
     let tps: u64 = lapic_ticks_per_second()
