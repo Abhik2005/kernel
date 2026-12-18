@@ -60,6 +60,8 @@ jobs:
 
       - name: Fetch pinned Velo compiler
         run: |
+          # export for this shell (GITHUB_ENV only affects later steps)
+          export VELO_TARGET_PLATFORM=windows
           echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
           git clone https://github.com/velo-compiler/velo.git easylang
@@ -118,6 +120,8 @@ jobs:
 
       - name: Fetch pinned Velo compiler
         run: |
+          # export for this shell (GITHUB_ENV only affects later steps)
+          export VELO_TARGET_PLATFORM=windows
           echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
           git clone https://github.com/velo-compiler/velo.git easylang
