@@ -21,8 +21,8 @@
 #   - Upstream Velo path bug FIXED at the pinned commit
 #     (easylang 783e0bb: path_to_native is platform-aware; the
 #     former gcc shim + verify-symlink workarounds are gone).
-#     The fix lives on the Abhik2005/velo fork until upstream
-#     merges it — CI clones the fork (see COMPILER.lock).
+#     The fix was merged upstream from the Abhik2005/velo fork;
+#     CI clones velo-compiler/velo directly again.
 #     VELO_TARGET_PLATFORM=windows is still required: the _linux
 #     stdlib variants fail codegen (page_linux.vl view-let
 #     globals emitted verbatim), so Windows variants are selected
@@ -62,7 +62,7 @@ jobs:
         run: |
           echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
-          git clone https://github.com/Abhik2005/velo.git easylang
+          git clone https://github.com/velo-compiler/velo.git easylang
           cd easylang && git checkout "$PIN"
           bash scripts/bootstrap.sh
 
@@ -120,7 +120,7 @@ jobs:
         run: |
           echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
-          git clone https://github.com/Abhik2005/velo.git easylang
+          git clone https://github.com/velo-compiler/velo.git easylang
           cd easylang && git checkout "$PIN"
           bash scripts/bootstrap.sh
 
