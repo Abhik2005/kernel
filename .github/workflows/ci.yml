@@ -97,3 +97,67 @@ jobs:
             kernel/build/qemu_*.err
             kernel/build/kernel.elf
           if-no-files-found: ignore
+
+  # Full-suite remainder (T93): every remaining case except the
+  # known timing-flaky smp_sched (gap 13.3), watchdog (5s
+  # soft-lockup detector is wall-clock sensitive on shared
+  # runners) and smp8 (8-vCPU bring-up is slow under overcommit;
+  # covered locally + by smpboot/smp4 here). Runs in parallel
+  # with build-and-smoke.
+  full-suite-rest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 python3-pil make grub-pc-bin xorriso mtools gdisk fdisk ovmf
+
+      - name: Install Velo-on-Linux gcc shim
+        run: |
+          SHIM=$RUNNER_TEMP/velo-shim
+          mkdir -p "$SHIM"
+          for name in gcc cc x86_64-elf-gcc x86_64-linux-gnu-gcc binvelo_gen2.exe binvelo_gen3.exe 'bin\velo_gen2.exe' 'bin\velo_gen3.exe'; do
+            cp kernel/scripts/ci/velo_gcc_shim.py "$SHIM/$name"
+            chmod +x "$SHIM/$name"
+          done
+          echo "$SHIM" >> "$GITHUB_PATH"
+          echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
+          echo "VELO_GEN2_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen2" >> "$GITHUB_ENV"
+          echo "VELO_GEN3_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen3" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned Velo compiler
+        run: |
+          PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
+          git clone https://github.com/velo-compiler/velo.git easylang
+          cd easylang && git checkout "$PIN"
+          ln -sf .velo_cache/verify_gen2.c '.velo_cache\verify_gen2.c'
+          ln -sf .velo_cache/verify_gen3.c '.velo_cache\verify_gen3.c'
+          bash scripts/bootstrap.sh
+
+      - name: Build kernel and tests
+        working-directory: kernel
+        run: |
+          make clean-cache
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" all
+          make CROSS=x86_64-linux-gnu-gcc VELO="$GITHUB_WORKSPACE/easylang/bin/velo" build/disk.img build/acpi_test.elf build/align_test.elf build/as_test.elf build/aslr_test.elf build/ata2_test.elf build/bigmem_test.elf build/canary_test.elf build/diskfull_test.elf build/ecam_test.elf build/env_test.elf build/exc_test.elf build/guard_test.elf build/heap_test.elf build/heap2_test.elf build/ioapic_test.elf build/line_test.elf build/logring_test.elf build/lru_test.elf build/msi_test.elf build/mutex2_test.elf build/panic2_test.elf build/part_test.elf build/pmm_smp_test.elf build/prio_test.elf build/ramdisk_test.elf build/reclaim_test.elf build/sched_pic_test.elf build/shell_test.elf build/sleep_test.elf build/smp_test.elf build/smp_multi_test.elf build/stack_test.elf build/sync_test.elf build/syscall2_test.elf build/heap3_test.elf build/vblk_test.elf build/vfs_write_test.elf build/vfssync_test.elf build/vfs_syscall_test.elf build/argv_test.elf
+
+      - name: QEMU remaining cases
+        working-directory: kernel
+        run: |
+          python3 tests/run_all.py acpi ahciroot align argv as aslr ata2 bigmem canary diskfull ecam env exc guard heap heap2 ioapic kernel_nodisk line logring lru msi mutex2 panic2 partgpt partmbr pmm_smp prio ramdisk reclaim sched_pic shell sleep smp smp4 stack sync syscall2 truncdisk userheap vblk vfs_write vfssync vfssys
+
+      - name: Upload QEMU logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-logs-rest
+          path: |
+            kernel/build/serial_*.log
+            kernel/build/qemu_*.err
+            kernel/build/kernel.elf
+          if-no-files-found: ignore
