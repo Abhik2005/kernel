@@ -4,5 +4,5 @@
 version=Velo v2.0.0-pre (Self-Hosted Native Compiler)
 sha256=3197C02C0B03E8CD245E9F36A08385573DA8D113490A974A95A2A25E3D1E5CB3
 git_head=783e0bb (fix(path): platform-aware path_to_native; supersedes b839983 pin. Linux bootstrap verified shim-free in WSL 2026-12-18)
-remote=git@github.com:velo-compiler/velo.git
+remote=https://github.com/Abhik2005/velo.git (fork of velo-compiler/velo carrying the fix; switch back to upstream once merged)
 pinned_on=2026-12-18
