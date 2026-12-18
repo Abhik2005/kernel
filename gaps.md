@@ -230,6 +230,12 @@ risk present today, **P1** = required for maturity, **P2** = robustness/polish.
   remain supported as ordinary runnable threads.
 - **4.7 [P2] No priorities, no load balancing/migration, no CPU affinity
   API beyond setup-time pinning, no realtime classes.**
+  *Partially resolved (T65/T91): per-thread priorities 0..2 with
+  strict-priority pick (T65); steal-on-idle load balancing (T91)
+  — an idle CPU migrates a waiting runnable thread from a busy
+  victim under g_sched_lock (`balance` case). Pinning is now
+  initial affinity only. Remaining: periodic rebalancing of
+  running threads, explicit affinity API, realtime classes.*
 - **4.8 [P2] User-thread exit path is a hack:** exit syscall marks done and
   forces `int $0x20`; the abandoned syscall frame on the shared syscall
   stack is only safe because the thread never resumes. A general

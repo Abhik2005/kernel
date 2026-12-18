@@ -983,6 +983,19 @@ evidence line, and strike the gap(s) in `gaps.md`.
   AP1..3 online, shell launches on BSP); -smp 8 stock boot
   verified manually (7 APs, ticks from all CPUs). Added to CI
   smoke subset. Suite 88/88.
+- [x] **T91. Scheduler load balancing (steal-on-idle)** (gaps 4.7) ✅ 2026-12-18
+  sched_on_timer picks via sched_pick_or_steal under g_sched_lock
+  (lock now spans pick + request_switch at all three timer sites
+  and the fault-kill site): when a CPU owns nothing runnable, it
+  steals a *waiting* runnable thread from a busy victim (victim
+  current must itself be runnable and != candidate; candidate
+  must not be any CPU's current or pending-next target), updating
+  sched_thread_cpu as the atomic commit. Pinning becomes initial
+  affinity. Migration counter via sched_migrations(). New
+  `balance` case (-smp 2: two CPU0-pinned workers, one stolen to
+  CPU1, both progress, PMM restored; 5/5 repeat runs clean after
+  fixing a pick/request race that double-scheduled the stolen
+  thread). Suite 89/89.
 
 ---
 

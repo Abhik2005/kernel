@@ -192,6 +192,10 @@ build/smp8_test.elf: tests/smp8_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ap_trampol
 	$(VELO) build tests/smp8_test.vl $(ASM_OBJS) build/ap_trampoline.o --freestanding \
 	    --target x86_64-elf -T linker.ld -o $@
 
+build/balance_test.elf: tests/balance_test.vl $(VEL_SRCS) $(ASM_OBJS) build/ap_trampoline.o linker.ld
+	$(VELO) build tests/balance_test.vl $(ASM_OBJS) build/ap_trampoline.o --freestanding \
+	    --target x86_64-elf -T linker.ld -o $@
+
 run-smp8-test: build/smp8_test.elf
 	qemu-system-x86_64 -kernel build/smp8_test.elf -smp 8 -serial stdio -display none -no-reboot -m 128
 
@@ -635,6 +639,7 @@ check:
 	$(VELO) check tests/pmm_smp_test.vl --freestanding
 	$(VELO) check tests/smp_multi_test.vl --freestanding
 	$(VELO) check tests/smp8_test.vl --freestanding
+	$(VELO) check tests/balance_test.vl --freestanding
 	$(VELO) check tests/bootinfo_test.vl --freestanding
 	$(VELO) check tests/acpi_test.vl --freestanding
 	$(VELO) check tests/ioapic_test.vl --freestanding
@@ -697,7 +702,7 @@ host-check:
 clean-cache:
 	rm -rf .velo_cache
 
-test: clean-cache all build/panic_test.elf build/pf_test.elf build/vmm_test.elf build/heap_test.elf build/dev_test.elf build/ring3_test.elf build/elfload_test.elf build/sched_test.elf build/sched_pic_test.elf build/sleep_test.elf build/smp_test.elf build/smp_sched_test.elf build/mutex_test.elf build/as_test.elf build/multi_test.elf build/vfs_test.elf build/vfs_syscall_test.elf build/argv_test.elf build/vfs_write_test.elf build/pmm_smp_test.elf build/smp_multi_test.elf build/smp8_test.elf build/userfault_test.elf build/bootinfo_test.elf build/acpi_test.elf build/ioapic_test.elf build/msi_test.elf build/ecam_test.elf build/thread_test.elf build/idle_test.elf build/sync_test.elf build/mutex2_test.elf build/reclaim_test.elf build/demand_test.elf build/aslr_test.elf build/stack_test.elf build/heap2_test.elf build/bigmem_test.elf build/vfsdel_test.elf build/vfsdir_test.elf build/vfssync_test.elf build/ata2_test.elf build/part_test.elf build/dynload_test.elf build/syscall2_test.elf build/env_test.elf build/heap3_test.elf build/sig_test.elf build/pie_test.elf build/line_test.elf build/fb2_test.elf build/rtc_test.elf build/vblk_test.elf build/net_test.elf build/power_test.elf build/panic2_test.elf build/canary_test.elf build/guard_test.elf build/wd_test.elf build/launcher_test.elf build/spawn_test.elf build/fuzz_test.elf build/exc_test.elf build/prio_test.elf build/ramdisk_test.elf build/align_test.elf build/lru_test.elf build/diskfull_test.elf build/logring_test.elf build/shell_test.elf build/ahci_test.elf build/nvme_test.elf build/fork_test.elf build/filemap_test.elf build/limine_uefi.img build/disk.img
+test: clean-cache all build/panic_test.elf build/pf_test.elf build/vmm_test.elf build/heap_test.elf build/dev_test.elf build/ring3_test.elf build/elfload_test.elf build/sched_test.elf build/sched_pic_test.elf build/sleep_test.elf build/smp_test.elf build/smp_sched_test.elf build/mutex_test.elf build/as_test.elf build/multi_test.elf build/vfs_test.elf build/vfs_syscall_test.elf build/argv_test.elf build/vfs_write_test.elf build/pmm_smp_test.elf build/smp_multi_test.elf build/smp8_test.elf build/balance_test.elf build/userfault_test.elf build/bootinfo_test.elf build/acpi_test.elf build/ioapic_test.elf build/msi_test.elf build/ecam_test.elf build/thread_test.elf build/idle_test.elf build/sync_test.elf build/mutex2_test.elf build/reclaim_test.elf build/demand_test.elf build/aslr_test.elf build/stack_test.elf build/heap2_test.elf build/bigmem_test.elf build/vfsdel_test.elf build/vfsdir_test.elf build/vfssync_test.elf build/ata2_test.elf build/part_test.elf build/dynload_test.elf build/syscall2_test.elf build/env_test.elf build/heap3_test.elf build/sig_test.elf build/pie_test.elf build/line_test.elf build/fb2_test.elf build/rtc_test.elf build/vblk_test.elf build/net_test.elf build/power_test.elf build/panic2_test.elf build/canary_test.elf build/guard_test.elf build/wd_test.elf build/launcher_test.elf build/spawn_test.elf build/fuzz_test.elf build/exc_test.elf build/prio_test.elf build/ramdisk_test.elf build/align_test.elf build/lru_test.elf build/diskfull_test.elf build/logring_test.elf build/shell_test.elf build/ahci_test.elf build/nvme_test.elf build/fork_test.elf build/filemap_test.elf build/limine_uefi.img build/disk.img
 	$(PYTHON) tests/run_all.py
 
 clean:

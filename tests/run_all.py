@@ -610,6 +610,16 @@ def case_smpboot():
         ])
 
 
+def case_balance():
+    return run_and_assert(
+        "balance", "balance_test.elf", ["-smp", "2"], "[balance] test halted", 90,
+        lambda t: [
+            ("[balance] migrated ok=1" in t, "waiting worker stolen to idle CPU1"),
+            ("[balance] pmm restored ok=1" in t, "PMM baseline restored after reap"),
+            ("[balance] test ok=1" in t, "load balancing verified"),
+        ])
+
+
 def case_userfault():
     ensure_disk()
     extra = ["-drive", f"file={DISK},format=raw,if=ide,index=0"]
@@ -1587,6 +1597,7 @@ CASES = {
     "smp4": case_smp4,
     "smp8": case_smp8,
     "smpboot": case_smpboot,
+    "balance": case_balance,
     "userfault": case_userfault,
     "grub": case_grub,
     "limine": case_limine,

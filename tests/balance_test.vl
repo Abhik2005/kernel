@@ -1,0 +1,124 @@
+// balance_test.vl — steal-on-idle load balancing test (T91).
+//
+// QEMU -smp 2. Two workers are created pinned to CPU 0; the
+// stock AP bring-up (smp_start_aps) brings CPU 1 online into
+// its idle context. Main sleeps on CPU 0 while both workers
+// contend there; CPU 1's idle tick must steal whichever
+// worker is *waiting* (never the running one) exactly once.
+// Asserts: both workers progress, exactly one ends recorded
+// on cpu=1 and the other on cpu=0, migration counter >= 1,
+// PMM restored.
+use "../src/drivers/serial.vl"
+use "../src/arch/x86_64/cpu.vl"
+use "../src/mm/pmm.vl"
+use "../src/drivers/apic.vl"
+use "../src/drivers/smp.vl"
+
+mut g_cnt0: u64 = 0 as u64
+mut g_cnt1: u64 = 0 as u64
+mut g_cpu0: u64 = 0 as u64
+mut g_cpu1: u64 = 0 as u64
+mut g_stop: u64 = 0 as u64
+
+act bool2u64(ok: bool) -> u64 {
+    if ok {
+        return 1 as u64
+    }
+    return 0 as u64
+}
+
+// Worker: arg 0/1 selects the tracking globals. Records the CPU
+// it currently runs on every lap and yields regularly so both
+// workers interleave on the pinned CPU before the steal.
+act balance_worker(a: u64) -> void {
+    mut n: u64 = 0 as u64
+    loop g_stop == (0 as u64) {
+        if a == (0 as u64) {
+            g_cnt0 += 1 as u64
+            g_cpu0 = lapic_id()
+        } else {
+            g_cnt1 += 1 as u64
+            g_cpu1 = lapic_id()
+        }
+        n += 1 as u64
+        if n >= (64 as u64) {
+            n = 0 as u64
+            sched_yield()
+        }
+    }
+}
+
+act kmain(mb_info: u64) -> void {
+    asm("cli")
+    serial_init()
+    serial_write("\r\n=== Velo load-balance test (T91) ===\r\n")
+    cpu_install()
+    pmm_init(mb_info)
+    mut ok: bool = apic_enable()
+    sched_init(1 as u64)
+    let started: u64 = smp_start_aps()
+    if started < (1 as u64) {
+        ok = false
+        serial_write("[balance] FAIL: no AP started\r\n")
+    }
+    let baseline: u64 = pmm_free_count()
+    asm("sti")
+    let fw: act(u64) -> void = balance_worker
+    let w0: i64 = sched_create(fw as u64, 0 as u64, 0 as u64)
+    let w1: i64 = sched_create(fw as u64, 1 as u64, 0 as u64)
+    if w0 < (0 as i64) or w1 < (0 as i64) {
+        ok = false
+    }
+    // Main (thread 0, also CPU 0) blocks; workers contend on
+    // CPU 0 until CPU 1 steals the waiting one.
+    sched_sleep(600 as u64)
+    g_stop = 1 as u64
+    // Bounded wait for both workers to notice g_stop and exit
+    // via the create trampoline.
+    mut polls: u64 = 0 as u64
+    loop polls < (2000 as u64) {
+        let d0: bool = w0 < (0 as i64) or sched_thread_state(w0 as u64) == (3 as u64)
+        let d1: bool = w1 < (0 as i64) or sched_thread_state(w1 as u64) == (3 as u64)
+        if d0 and d1 {
+            polls = 2000 as u64
+        } else {
+            sched_sleep(10 as u64)
+            polls += 1
+        }
+    }
+    let mig: u64 = sched_migrations()
+    klog_dec("[balance] migrations=", mig)
+    klog_dec("[balance] cnt0=", g_cnt0)
+    klog_dec("[balance] cnt1=", g_cnt1)
+    klog_dec("[balance] cpu0=", g_cpu0)
+    klog_dec("[balance] cpu1=", g_cpu1)
+    mut bal_ok: bool = true
+    if g_cnt0 < (1000 as u64) or g_cnt1 < (1000 as u64) {
+        bal_ok = false
+    }
+    // Either worker may be the one stolen (whoever is waiting
+    // when the idle CPU ticks); exactly one must end on CPU 1
+    // and exactly one on CPU 0.
+    if g_cpu0 == g_cpu1 {
+        bal_ok = false
+    }
+    if mig < (1 as u64) {
+        bal_ok = false
+    }
+    klog_dec("[balance] migrated ok=", bool2u64(bal_ok))
+    if bal_ok == false {
+        ok = false
+    }
+    sched_reap_done()
+    let after: u64 = pmm_free_count()
+    klog_dec("[balance] pmm restored ok=", bool2u64(after == baseline))
+    if after != baseline {
+        ok = false
+    }
+    klog_dec("[balance] test ok=", bool2u64(ok))
+    serial_write("[balance] test halted\r\n")
+    asm("cli")
+    loop {
+        asm("hlt")
+    }
+}

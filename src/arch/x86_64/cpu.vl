@@ -176,6 +176,7 @@ mut g_sched_enabled: bool = false
 mut g_sched_quantum: u64 = 50 as u64
 mut g_thread_count: u64 = 0 as u64
 mut g_sched_lock: u64 = 0 as u64
+mut g_sched_migrations: u64 = 0 as u64
 
 // --- Low-level CPU ops -------------------------------------------------------
 
@@ -568,6 +569,77 @@ act sched_pick_next(cur: u64, cpu: u64) -> i64 {
     return sched_pick_at(cur, cpu, 0 as u64)
 }
 
+// Load balancing (T91): steal a *waiting* runnable thread from a
+// busy victim CPU. Caller must hold g_sched_lock (serializes all
+// timer picks, so the owner write below is the atomic commit and
+// the victim cannot pick the same thread concurrently). Victim
+// must be running a runnable thread itself (so it keeps >=1
+// runnable after the steal) and the candidate must not be any
+// CPU's current thread (no ping-pong of running threads).
+// Priority classes are scanned high-to-low like sched_pick_next.
+act sched_steal_pick(cpu: u64) -> i64 {
+    mut pass: u64 = 0 as u64
+    loop pass < (3 as u64) {
+        let minprio: u64 = (2 as u64) - pass
+        mut victim: u64 = 0 as u64
+        loop victim < (8 as u64) {
+            if victim != cpu {
+                let vcur: u64 = volatile_read((sched_cpu_current_base() + victim * (8 as u64)) as @u64)
+                if vcur < (8 as u64) and volatile_read(sched_slot(vcur) + 2) == (1 as u64) {
+                    mut step: u64 = 1 as u64
+                    loop step <= (8 as u64) {
+                        let cand: u64 = (vcur + step) % (8 as u64)
+                        if cand != vcur {
+                            let owner: u64 = volatile_read((sched_thread_cpu_base() + cand * (8 as u64)) as @u64)
+                            let state: u64 = volatile_read(sched_slot(cand) + 2)
+                            let prio: u64 = volatile_read((sched_prio_base() + cand * (8 as u64)) as @u64)
+                            if owner == victim and state == (1 as u64) and prio >= minprio {
+                                mut running: bool = false
+                                mut c2: u64 = 0 as u64
+                                loop c2 < (8 as u64) {
+                                    if volatile_read((sched_cpu_current_base() + c2 * (8 as u64)) as @u64) == cand {
+                                        running = true
+                                    }
+                                    c2 += 1
+                                }
+                                // Also skip the victim's pending switch target
+                                // (manual sched_switch_to commits outside the
+                                // lock): picking it would double-schedule.
+                                if volatile_read((sched_cpu_switch_base() + victim * (8 as u64)) as @u64) != (0 as u64) and volatile_read((sched_cpu_next_base() + victim * (8 as u64)) as @u64) == cand {
+                                    running = true
+                                }
+                                if running == false {
+                                    volatile_write((sched_thread_cpu_base() + cand * (8 as u64)) as @u64, cpu)
+                                    g_sched_migrations += 1 as u64
+                                    return cand as i64
+                                }
+                            }
+                        }
+                        step += 1
+                    }
+                }
+            }
+            victim += 1
+        }
+        pass += 1
+    }
+    return -1 as i64
+}
+
+// Owned pick first; steal only when this CPU has nothing
+// runnable of its own. Caller holds g_sched_lock.
+act sched_pick_or_steal(cur: u64, cpu: u64) -> i64 {
+    let own: i64 = sched_pick_next(cur, cpu)
+    if own >= (0 as i64) {
+        return own
+    }
+    return sched_steal_pick(cpu)
+}
+
+view act sched_migrations() -> u64 {
+    return g_sched_migrations
+}
+
 view act sched_priority(idx: u64) -> u64 {
     if idx >= (8 as u64) {
         return 0 as u64
@@ -771,10 +843,17 @@ act sched_on_timer() -> void {
     let cur: u64 = volatile_read((sched_cpu_current_base() + cpu * (8 as u64)) as @u64)
     if cur == (9999 as u64) {
         // Idle fallback (T21): leave idle only for a runnable thread.
-        let nxt_idle: i64 = sched_pick_next(cur, cpu)
+        // T91: steal from a busy victim when we own nothing runnable.
+        // Lock spans pick + request_switch so a concurrent stealer
+        // on another CPU can never pick the same thread (the
+        // current/next commit in isr_common happens after unlock,
+        // but the owner/next words written here are the commit).
+        let lk_idle: u64 = sched_lock_acquire()
+        let nxt_idle: i64 = sched_pick_or_steal(cur, cpu)
         if nxt_idle >= (0 as i64) {
             sched_request_switch(nxt_idle as u64, cpu)
         }
+        sched_lock_release(lk_idle)
         return
     }
     if cur >= (8 as u64) {
@@ -782,12 +861,14 @@ act sched_on_timer() -> void {
     }
     let cur_state: u64 = volatile_read(sched_slot(cur) + 2)
     if cur_state == (2 as u64) or cur_state == (4 as u64) or cur_state == (5 as u64) or cur_state == (3 as u64) {
-        let nxt: i64 = sched_pick_next(cur, cpu)
+        let lk_blk: u64 = sched_lock_acquire()
+        let nxt: i64 = sched_pick_or_steal(cur, cpu)
         if nxt >= (0 as i64) {
             sched_request_switch(nxt as u64, cpu)
         } else {
             sched_request_switch(9999 as u64, cpu)
         }
+        sched_lock_release(lk_blk)
         return
     }
     let slice_ptr: @u64 = sched_slice_ptr(cpu)
@@ -796,13 +877,15 @@ act sched_on_timer() -> void {
     if slice < g_sched_quantum {
         return
     }
-    let nxt2: i64 = sched_pick_next(cur, cpu)
+    let lk_q: u64 = sched_lock_acquire()
+    let nxt2: i64 = sched_pick_or_steal(cur, cpu)
     if nxt2 >= (0 as i64) {
         sched_request_switch(nxt2 as u64, cpu)
     } else if cur_state == (3 as u64) {
         // Zombie current with nothing runnable: park in idle.
         sched_request_switch(9999 as u64, cpu)
     }
+    sched_lock_release(lk_q)
 }
 
 // Block the calling thread for at least `ticks` timer ticks. Forces
@@ -2229,6 +2312,7 @@ act isr_dispatch(regs: @Regs) -> void {
             volatile_write((sched_exit_stat_base() + cur * (8 as u64)) as @u64, fsig)
             volatile_write((sched_exit_codes_base() + cur * (8 as u64)) as @u64, (128 as u64) + fsig)
             sched_mark_current_done()
+            let lk_fk: u64 = sched_lock_acquire()
             let nxt: i64 = sched_pick_next(cur, cpu)
             if nxt >= (0 as i64) {
                 sched_request_switch(nxt as u64, cpu)
@@ -2236,6 +2320,7 @@ act isr_dispatch(regs: @Regs) -> void {
                 // Nothing runnable: idle instead of parking forever.
                 sched_request_switch(9999 as u64, cpu)
             }
+            sched_lock_release(lk_fk)
             return
         }
         serial_write("[halted: exception]\r\n")
