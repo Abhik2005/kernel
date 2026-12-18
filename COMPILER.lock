@@ -2,7 +2,7 @@
 # Binary: C:\projects\easylang\bin\velo.exe (github.com/velo-compiler/velo)
 # Bump deliberately: rebuild, spot-check the suite, update hash+head.
 version=Velo v2.0.0-pre (Self-Hosted Native Compiler)
-sha256=B24A24D53EAA69D8589706D4A2643A8C9C85C4AE87D8C405C3FBF84453BBD780
-git_head=b839983 (binary built 2026-12-16 21:04, after b839983 21:01 and before aa43420 21:06; re-pinned 2026-12-17 after 78/78 velo checks pass)
+sha256=3197C02C0B03E8CD245E9F36A08385573DA8D113490A974A95A2A25E3D1E5CB3
+git_head=783e0bb (fix(path): platform-aware path_to_native; supersedes b839983 pin. Linux bootstrap verified shim-free in WSL 2026-12-18)
 remote=git@github.com:velo-compiler/velo.git
-pinned_on=2026-12-17
+pinned_on=2026-12-18

@@ -18,17 +18,14 @@
 #     CI installs gcc-x86-64-linux-gnu and passes
 #     CROSS=x86_64-linux-gnu-gcc (freestanding -m64 builds work
 #     with the host driver; AP blobs use objcopy from binutils).
-#   - Upstream Velo driver bug (std/path/path.vl path_to_native
-#     converts every '/' to '\\' unconditionally): on Linux its gcc
-#     invocations fail with ".velo_cache\\main_<hash>.c: No such
-#     file or directory". Workaround until upstream fixes it: a
-#     gcc shim first on PATH rewrites backslashes in argv (see
-#     scripts/ci/velo_gcc_shim.py), VELO_TARGET_PLATFORM=windows
-#     selects the proven Windows stdlib variants (the _linux
-#     variants currently fail codegen), and backslash-named
-#     symlinks satisfy the determinism check's artifact reads.
-#     Verified locally in WSL (bootstrap Gen1->Gen2->Gen3 +
-#     SHA-256 MATCH at the pinned commit).
+#   - Upstream Velo path bug FIXED at the pinned commit
+#     (easylang 783e0bb: path_to_native is platform-aware; the
+#     former gcc shim + verify-symlink workarounds are gone).
+#     VELO_TARGET_PLATFORM=windows is still required: the _linux
+#     stdlib variants fail codegen (page_linux.vl view-let
+#     globals emitted verbatim), so Windows variants are selected
+#     on Linux hosts. Verified in WSL: bootstrap Gen1->Gen2->Gen3
+#     SHA-256 MATCH with no shim.
 #   - Boot-image cases (grub, limine, uefi, bootinfo) build their
 #     ISOs/images natively on Linux (recipes fall back to wsl.exe
 #     only when grub-mkrescue is absent, i.e. Windows hosts).
@@ -52,26 +49,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 python3-pil make grub-pc-bin xorriso mtools gdisk fdisk ovmf
 
-      - name: Install Velo-on-Linux gcc shim
+      - name: Alias cross gcc for Velo target resolution
         run: |
-          SHIM=$RUNNER_TEMP/velo-shim
+          SHIM=$RUNNER_TEMP/gcc-alias
           mkdir -p "$SHIM"
-          for name in gcc cc x86_64-elf-gcc x86_64-linux-gnu-gcc binvelo_gen2.exe binvelo_gen3.exe 'bin\velo_gen2.exe' 'bin\velo_gen3.exe'; do
-            cp kernel/scripts/ci/velo_gcc_shim.py "$SHIM/$name"
-            chmod +x "$SHIM/$name"
-          done
+          ln -s "$(command -v x86_64-linux-gnu-gcc)" "$SHIM/x86_64-elf-gcc"
           echo "$SHIM" >> "$GITHUB_PATH"
-          echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
-          echo "VELO_GEN2_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen2" >> "$GITHUB_ENV"
-          echo "VELO_GEN3_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen3" >> "$GITHUB_ENV"
 
       - name: Fetch pinned Velo compiler
         run: |
+          echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
           git clone https://github.com/velo-compiler/velo.git easylang
           cd easylang && git checkout "$PIN"
-          ln -sf .velo_cache/verify_gen2.c '.velo_cache\verify_gen2.c'
-          ln -sf .velo_cache/verify_gen3.c '.velo_cache\verify_gen3.c'
           bash scripts/bootstrap.sh
 
       - name: Build kernel and tests
@@ -117,26 +107,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-x86-64-linux-gnu qemu-system-x86 python3 python3-pil make grub-pc-bin xorriso mtools gdisk fdisk ovmf
 
-      - name: Install Velo-on-Linux gcc shim
+      - name: Alias cross gcc for Velo target resolution
         run: |
-          SHIM=$RUNNER_TEMP/velo-shim
+          SHIM=$RUNNER_TEMP/gcc-alias
           mkdir -p "$SHIM"
-          for name in gcc cc x86_64-elf-gcc x86_64-linux-gnu-gcc binvelo_gen2.exe binvelo_gen3.exe 'bin\velo_gen2.exe' 'bin\velo_gen3.exe'; do
-            cp kernel/scripts/ci/velo_gcc_shim.py "$SHIM/$name"
-            chmod +x "$SHIM/$name"
-          done
+          ln -s "$(command -v x86_64-linux-gnu-gcc)" "$SHIM/x86_64-elf-gcc"
           echo "$SHIM" >> "$GITHUB_PATH"
-          echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
-          echo "VELO_GEN2_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen2" >> "$GITHUB_ENV"
-          echo "VELO_GEN3_ABS=$GITHUB_WORKSPACE/easylang/bin/velo_gen3" >> "$GITHUB_ENV"
 
       - name: Fetch pinned Velo compiler
         run: |
+          echo "VELO_TARGET_PLATFORM=windows" >> "$GITHUB_ENV"
           PIN=$(grep '^git_head=' kernel/COMPILER.lock | cut -d= -f2 | awk '{print $1}')
           git clone https://github.com/velo-compiler/velo.git easylang
           cd easylang && git checkout "$PIN"
-          ln -sf .velo_cache/verify_gen2.c '.velo_cache\verify_gen2.c'
-          ln -sf .velo_cache/verify_gen3.c '.velo_cache\verify_gen3.c'
           bash scripts/bootstrap.sh
 
       - name: Build kernel and tests

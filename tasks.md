@@ -983,6 +983,19 @@ evidence line, and strike the gap(s) in `gaps.md`.
   AP1..3 online, shell launches on BSP); -smp 8 stock boot
   verified manually (7 APs, ticks from all CPUs). Added to CI
   smoke subset. Suite 88/88.
+- [x] **T93. Upstream path_to_native fix; retire CI shim** ✅ 2026-12-18
+  Easylang 783e0bb: path_to_native is platform-aware (converts
+  only on Windows hosts via velo_host_platform; view extern in
+  std/path + platform_resolve, freestanding header stub added).
+  Bootstrap chain regenerated (Gen2==Gen3 SHA-256 MATCH,
+  bootstrap.c refreshed + website mirror); easylang full suite
+  shows only the pre-existing encoding-pin failure. Kernel
+  re-pinned to 783e0bb (Gen3 sha256 3197c02c...): gcc shim and
+  verify-symlink workarounds deleted from CI; only the
+  x86_64-elf-gcc alias symlink + VELO_TARGET_PLATFORM=windows
+  remain (Linux stdlib variants still fail codegen — tracked
+  upstream in gaps.md Phase 90). Verified shim-free in WSL:
+  bootstrap, kernel build, kernel_disk/baremetal/balance pass.
 - [x] **T91. Scheduler load balancing (steal-on-idle)** (gaps 4.7) ✅ 2026-12-18
   sched_on_timer picks via sched_pick_or_steal under g_sched_lock
   (lock now spans pick + request_switch at all three timer sites
